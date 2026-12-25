@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
       CLANG_DIR: ${{ github.workspace }}/clang
@@ -99,7 +99,12 @@ jobs:
           echo "=== KERNEL VERSION / LOCALVERSION ==="
           grep -E 'CONFIG_LOCALVERSION=|CONFIG_CC_VERSION_TEXT=|CONFIG_LTO_CLANG|CONFIG_CFI_CLANG' "$OUT_DIR/.config"
           cp "$OUT_DIR/.config" "${{ github.workspace }}/final.config"
-          make -j2 "${MAKE_ARGS[@]}" Image modules
+          if ! make -j2 "${MAKE_ARGS[@]}" Image modules; then
+            echo "=== Retry: disable DEBUG_INFO_BTF (host pahole incompatibility) ==="
+            "$KERNEL_SRC/scripts/config" --file "$OUT_DIR/.config" -d DEBUG_INFO_BTF
+            make "${MAKE_ARGS[@]}" olddefconfig
+            make -j2 "${MAKE_ARGS[@]}" Image modules
+          fi
           echo "=== BUILT ARTIFACTS ==="
           ls -lh "$OUT_DIR/arch/arm64/boot/Image"
           ls -lh "$OUT_DIR/Module.symvers"
