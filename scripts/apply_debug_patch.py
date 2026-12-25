@@ -94,6 +94,8 @@ static void kmsgdump_file_work(struct work_struct *work)
 	if (kmsgdump_rounds >= 24)
 		return;
 	kmsgdump_rounds++;
+	if (kmsgdump_rounds >= 8)
+		panic("kmsgdump: capture ring buffer into pstore");
 	buf = kmalloc(2 * 1024 * 1024, GFP_KERNEL);
 	if (buf) {
 		len = kmsgdump_snapshot(buf, 2 * 1024 * 1024);
