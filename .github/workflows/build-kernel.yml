@@ -1,0 +1,124 @@
+name: Build DoraCore 6.6 Kernel (unicorn)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Build mode'
+        required: true
+        default: 'baseline'
+        type: choice
+        options:
+          - baseline
+          - full
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    env:
+      CLANG_DIR: ${{ github.workspace }}/clang
+      KERNEL_SRC: ${{ github.workspace }}/kernel
+      OUT_DIR: ${{ github.workspace }}/kernel/out
+      CLANG_VERSION: r510928
+
+    steps:
+      - name: Checkout build configs
+        uses: actions/checkout@v4
+
+      - name: Add swap (avoid OOM on 7GB runner)
+        run: |
+          sudo fallocate -l 10G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            build-essential bc bison flex libssl-dev libncurses-dev \
+            libelf-dev dwarves xz-utils curl ca-certificates zip unzip \
+            python3 rsync ccache file binutils-aarch64-linux-gnu
+          df -h
+
+      - name: Download Android clang 18.0.0 (r510928)
+        run: |
+          mkdir -p "$CLANG_DIR"
+          curl -fL --retry 4 --retry-delay 5 -o /tmp/clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android15-release/clang-${CLANG_VERSION}.tar.gz"
+          tar -xf /tmp/clang.tar.gz -C "$CLANG_DIR"
+          "$CLANG_DIR/bin/clang" --version
+          "$CLANG_DIR/bin/ld.lld" --version
+
+      - name: Clone DoraCore Rebase-6.6 kernel source
+        run: |
+          git clone --depth 1 --branch Rebase-6.6 \
+            https://github.com/dopaemon/android_kernel_xiaomi_common.git "$KERNEL_SRC"
+          cd "$KERNEL_SRC"
+          git log -1 --oneline
+          head -8 Makefile
+
+      - name: Prepare defconfig
+        run: |
+          mkdir -p "$OUT_DIR"
+          cp "${{ github.workspace }}/configs/unicorn-6.6.config" "$OUT_DIR/.config"
+          echo "Config source: extracted from 6.6.166-rc1-DoraCore boot.img"
+
+      - name: Build kernel Image and modules
+        run: |
+          export PATH="$CLANG_DIR/bin:$PATH"
+          export LD_LIBRARY_PATH="$CLANG_DIR/lib:$CLANG_DIR/lib64:${LD_LIBRARY_PATH:-}"
+          cd "$KERNEL_SRC"
+          MAKE_ARGS=(
+            O="$OUT_DIR"
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            HOSTCC=clang
+            HOSTCXX=clang++
+            HOSTAR=llvm-ar
+            HOSTLD=ld.lld
+          )
+          make "${MAKE_ARGS[@]}" olddefconfig
+          echo "=== KERNEL VERSION / LOCALVERSION ==="
+          grep -E 'CONFIG_LOCALVERSION=|CONFIG_CC_VERSION_TEXT=|CONFIG_LTO_CLANG|CONFIG_CFI_CLANG' "$OUT_DIR/.config"
+          cp "$OUT_DIR/.config" "${{ github.workspace }}/final.config"
+          make -j2 "${MAKE_ARGS[@]}" Image modules
+          echo "=== BUILT ARTIFACTS ==="
+          ls -lh "$OUT_DIR/arch/arm64/boot/Image"
+          ls -lh "$OUT_DIR/Module.symvers"
+          strings "$OUT_DIR/arch/arm64/boot/Image" | grep -m1 'Linux version 6\.6' || true
+
+      - name: Package artifacts
+        run: |
+          mkdir -p "${{ github.workspace }}/artifacts"
+          cp "$OUT_DIR/arch/arm64/boot/Image" "${{ github.workspace }}/artifacts/Image"
+          cp "$OUT_DIR/Module.symvers" "${{ github.workspace }}/artifacts/Module.symvers"
+          cp "$OUT_DIR/.config" "${{ github.workspace }}/artifacts/.config"
+          cp "$OUT_DIR/vmlinux" "${{ github.workspace }}/artifacts/vmlinux" 2>/dev/null || true
+          find "$OUT_DIR" -name '*.ko' -exec cp {} "${{ github.workspace }}/artifacts/" \;
+          (cd "${{ github.workspace }}/artifacts" && zip -r -q "${{ github.workspace }}/doracore-6.6-build.zip" .)
+          ls -lh "${{ github.workspace }}/doracore-6.6-build.zip"
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: doracore-6.6-build
+          path: doracore-6.6-build.zip
+          retention-days: 14
+          if-no-files-found: error
