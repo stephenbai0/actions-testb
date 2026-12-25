@@ -1,0 +1,23 @@
+name: fetch-twrp
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download TWRP images
+        run: |
+          mkdir -p out
+          set -x
+          curl -L --retry 4 --retry-delay 5 --max-time 900 -o out/twrp_A15.img "https://downloads.sourceforge.net/project/recovery-for-xiaomi-devices/unicorn/twrp-3.7.1_12-v9.0_A15-unicorn-skkk.img"
+          curl -L --retry 4 --retry-delay 5 --max-time 900 -o out/twrp_A14.img "https://downloads.sourceforge.net/project/recovery-for-xiaomi-devices/unicorn/twrp-3.7.1_12-v8.6_A14-unicorn-skkk.img"
+          curl -L --retry 4 --retry-delay 5 --max-time 900 -o out/twrp_16.img "https://downloads.sourceforge.net/project/recovery-for-xiaomi-devices/unicorn/twrp-3.7.1_16-unicorn-lingqiqi5211.img"
+          ls -la out
+          sha256sum out/*
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-images
+          path: out/*
