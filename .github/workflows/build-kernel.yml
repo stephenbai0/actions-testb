@@ -79,6 +79,7 @@ jobs:
           cd "$KERNEL_SRC"
           MAKE_ARGS=(
             O="$OUT_DIR"
+            LOCALVERSION=
             ARCH=arm64
             LLVM=1
             LLVM_IAS=1
