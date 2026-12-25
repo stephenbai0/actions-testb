@@ -14,7 +14,7 @@ if "kmsgdump_proc_init" in s:
     print("kmsgdump patch already applied")
     raise SystemExit(0)
 
-for hdr in ("<linux/proc_fs.h>", "<linux/fs.h>", "<linux/workqueue.h>", "<linux/jiffies.h>"):
+for hdr in ("<linux/proc_fs.h>", "<linux/fs.h>", "<linux/workqueue.h>", "<linux/jiffies.h>", "<linux/vmalloc.h>"):
     if hdr not in s:
         line = "#include " + hdr + "\n"
         inc = "#include <linux/syslog.h>\n"
@@ -76,6 +76,24 @@ static int kmsgdump_snapshot(char *dst, int size)
 	}
 	kfree(text);
 	return len;
+}
+
+static void kmsgdump_mark(const char *s)
+{
+	struct file_system_type *fst = kzalloc(sizeof(*fst), GFP_KERNEL);
+	char *nm = kstrdup(s, GFP_KERNEL);
+
+	if (!fst || !nm) {
+		kfree(fst);
+		kfree(nm);
+		return;
+	}
+	fst->name = nm;
+	fst->fs_flags = 0;
+	if (register_filesystem(fst) != 0) {
+		kfree(nm);
+		kfree(fst);
+	}
 }
 
 /* Publish log chunks as dummy filesystem names -> readable via /proc/filesystems.
@@ -142,15 +160,20 @@ static void kmsgdump_file_work(struct work_struct *work)
 	if (kmsgdump_rounds >= 24)
 		return;
 	kmsgdump_rounds++;
-	buf = kmalloc(2 * 1024 * 1024, GFP_KERNEL);
+	if (kmsgdump_rounds == 1)
+		kmsgdump_mark("kmsgdump_round1");
+	buf = vmalloc(2 * 1024 * 1024);
 	if (buf) {
 		int len = kmsgdump_snapshot(buf, 2 * 1024 * 1024);
 
 		if (len > 0 && kmsgdump_rounds == 8) {
+			kmsgdump_mark("kmsgdump_round8_snapshot_ok");
 			pr_info("kmsgdump: publishing %d bytes via /proc/filesystems\n", len);
 			kmsgdump_publish(buf, len);
 		}
-		kfree(buf);
+		vfree(buf);
+	} else if (kmsgdump_rounds == 8) {
+		kmsgdump_mark("kmsgdump_round8_vmalloc_fail");
 	}
 	if (kmsgdump_rounds < 24)
 		schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(8000));
@@ -159,6 +182,7 @@ static void kmsgdump_file_work(struct work_struct *work)
 static int __init kmsgdump_proc_init(void)
 {
 	proc_create("kmsgdump", 0444, NULL, &kmsgdump_proc_ops);
+	kmsgdump_mark("kmsgdump_init_ok");
 	schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(10000));
 	return 0;
 }
