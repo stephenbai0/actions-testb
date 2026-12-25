@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Inject a /proc/kmsgdump debug entry into kernel/printk/printk.c (idempotent)."""
+"""Inject debug kernel log dump helpers into kernel/printk/printk.c (idempotent).
+
+1. /proc/kmsgdump    : read kernel ring buffer (may be blocked by SELinux for shell)
+2. delayed workqueue : copies ring buffer to /data/local/tmp/kmsg.txt every 15s (12 rounds)
+"""
 import os
 from pathlib import Path
 
@@ -10,40 +14,82 @@ if "kmsgdump_proc_init" in s:
     print("kmsgdump patch already applied")
     raise SystemExit(0)
 
-if "<linux/proc_fs.h>" not in s:
-    inc = "#include <linux/syslog.h>\n"
-    if inc in s:
-        s = s.replace(inc, inc + "#include <linux/proc_fs.h>\n", 1)
-    else:
-        s = "#include <linux/proc_fs.h>\n" + s
+for hdr in ("<linux/proc_fs.h>", "<linux/fs.h>", "<linux/workqueue.h>"):
+    if hdr not in s:
+        inc = "#include <linux/syslog.h>\n"
+        if inc in s:
+            s = s.replace(inc, inc + hdr + "\n", 1)
+        else:
+            s = hdr + "\n" + s
 
 anchor = "static void syslog_clear(void)\n"
 assert anchor in s, "syslog_clear anchor not found"
 
-block = '''/* ---- begin kmsgdump debug proc entry ---- */
+block = r'''/* ---- begin kmsgdump debug proc entry ---- */
 static ssize_t kmsgdump_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
-\tint len;
+	int len;
 
-\tif (*ppos)
-\t\treturn 0;
-\tif (count > (size_t)4 * 1024 * 1024)
-\t\tcount = (size_t)4 * 1024 * 1024;
-\tlen = syslog_print_all(buf, (int)count, false);
-\tif (len > 0)
-\t\t*ppos += len;
-\treturn len;
+	if (*ppos)
+		return 0;
+	if (count > (size_t)4 * 1024 * 1024)
+		count = (size_t)4 * 1024 * 1024;
+	len = syslog_print_all(buf, (int)count, false);
+	if (len > 0)
+		*ppos += len;
+	return len;
 }
 
 static const struct proc_ops kmsgdump_proc_ops = {
-\t.proc_read = kmsgdump_read,
-\t.proc_lseek = default_llseek,
+	.proc_read = kmsgdump_read,
+	.proc_lseek = default_llseek,
 };
+
+static int kmsgdump_rounds;
+static void kmsgdump_file_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(kmsgdump_file_work_struct, kmsgdump_file_work);
+
+static void kmsgdump_file_work(struct work_struct *work)
+{
+	static const char *const paths[] = {
+		"/data/local/tmp/kmsg.txt",
+		"/metadata/kmsg.txt",
+	};
+	char *buf;
+	int len, i;
+	struct file *f;
+	loff_t pos;
+
+	if (kmsgdump_rounds >= 12)
+		return;
+	kmsgdump_rounds++;
+	buf = kmalloc(2 * 1024 * 1024, GFP_KERNEL);
+	if (buf) {
+		len = syslog_print_all(buf, 2 * 1024 * 1024, false);
+		if (len > 0) {
+			for (i = 0; i < (int)(sizeof(paths) / sizeof(paths[0])); i++) {
+				f = filp_open(paths[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+				if (IS_ERR(f))
+					continue;
+				pos = 0;
+				if (kernel_write(f, buf, len, &pos) > 0) {
+					filp_close(f, NULL);
+					break;
+				}
+				filp_close(f, NULL);
+			}
+		}
+		kfree(buf);
+	}
+	if (kmsgdump_rounds < 12)
+		schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(15000));
+}
 
 static int __init kmsgdump_proc_init(void)
 {
-\tproc_create("kmsgdump", 0444, NULL, &kmsgdump_proc_ops);
-\treturn 0;
+	proc_create("kmsgdump", 0444, NULL, &kmsgdump_proc_ops);
+	schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(20000));
+	return 0;
 }
 late_initcall(kmsgdump_proc_init);
 /* ---- end kmsgdump debug proc entry ---- */
