@@ -2,7 +2,8 @@
 """Inject debug kernel log dump helpers into kernel/printk/printk.c (idempotent).
 
 1. /proc/kmsgdump    : read kernel ring buffer (may be blocked by SELinux for shell)
-2. delayed workqueue : copies ring buffer to /data/local/tmp/kmsg.txt every 15s (12 rounds)
+2. delayed workqueue : every 6s snapshots the ring buffer and publishes it in rounds
+                       1..4 as dummy filesystem names readable via /proc/filesystems
 """
 import os
 from pathlib import Path
@@ -100,13 +101,14 @@ static void kmsgdump_mark(const char *s)
  * Names must not contain '.' (BUG_ON in register_filesystem), so encode:
  *   keep 0x21..0x7e except '.', '%', '\\'
  *   everything else -> "%XX" (uppercase hex)
+ * Chunk name format: "#<round letter a..p><5-digit idx>:" + payload
  */
-static int kmsgdump_publish(const char *log, int total)
+static int kmsgdump_publish(const char *log, int total, int round)
 {
 	const int chunk = 380;
 	int off = 0, idx = 0, nfs = 0;
 
-	while (off < total && idx < 6000) {
+	while (off < total && idx < 60000) {
 		struct file_system_type *fst;
 		char *nm;
 		int n = total - off, i, o = 0;
@@ -122,6 +124,8 @@ static int kmsgdump_publish(const char *log, int total)
 			break;
 		}
 		nm[o++] = '#';
+		nm[o++] = 'a' + (round & 15);
+		nm[o++] = '0' + (idx / 10000) % 10;
 		nm[o++] = '0' + (idx / 1000) % 10;
 		nm[o++] = '0' + (idx / 100) % 10;
 		nm[o++] = '0' + (idx / 10) % 10;
@@ -160,30 +164,26 @@ static void kmsgdump_file_work(struct work_struct *work)
 	if (kmsgdump_rounds >= 24)
 		return;
 	kmsgdump_rounds++;
-	if (kmsgdump_rounds == 1)
-		kmsgdump_mark("kmsgdump_round1");
-	buf = vmalloc(2 * 1024 * 1024);
+	kmsgdump_mark("kmsgdump_round");
+	buf = vmalloc(12 * 1024 * 1024);
 	if (buf) {
-		int len = kmsgdump_snapshot(buf, 2 * 1024 * 1024);
+		int len = kmsgdump_snapshot(buf, 12 * 1024 * 1024);
 
-		if (len > 0 && kmsgdump_rounds == 8) {
-			kmsgdump_mark("kmsgdump_round8_snapshot_ok");
-			pr_info("kmsgdump: publishing %d bytes via /proc/filesystems\n", len);
-			kmsgdump_publish(buf, len);
+		if (len > 0 && kmsgdump_rounds >= 1 && kmsgdump_rounds <= 4) {
+			pr_info("kmsgdump: round %d publishing %d bytes\n", kmsgdump_rounds, len);
+			kmsgdump_publish(buf, len, kmsgdump_rounds);
 		}
 		vfree(buf);
-	} else if (kmsgdump_rounds == 8) {
-		kmsgdump_mark("kmsgdump_round8_vmalloc_fail");
 	}
 	if (kmsgdump_rounds < 24)
-		schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(8000));
+		schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(6000));
 }
 
 static int __init kmsgdump_proc_init(void)
 {
 	proc_create("kmsgdump", 0444, NULL, &kmsgdump_proc_ops);
 	kmsgdump_mark("kmsgdump_init_ok");
-	schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(10000));
+	schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(6000));
 	return 0;
 }
 late_initcall(kmsgdump_proc_init);
