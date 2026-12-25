@@ -50,6 +50,34 @@ static int kmsgdump_rounds;
 static void kmsgdump_file_work(struct work_struct *work);
 static DECLARE_DELAYED_WORK(kmsgdump_file_work_struct, kmsgdump_file_work);
 
+/* Copy the whole ring buffer into a kernel buffer (no copy_to_user involved). */
+static int kmsgdump_snapshot(char *dst, int size)
+{
+	struct printk_info info;
+	struct printk_record r;
+	char *text;
+	int len = 0;
+	u64 seq;
+	bool time;
+
+	text = kmalloc(PRINTK_MESSAGE_MAX, GFP_KERNEL);
+	if (!text)
+		return -ENOMEM;
+	time = printk_time;
+	seq = find_first_fitting_seq(latched_seq_read_nolock(&clear_seq), -1, size, true, time);
+	prb_rec_init_rd(&r, &info, text, PRINTK_MESSAGE_MAX);
+	prb_for_each_record(seq, prb, seq, &r) {
+		int textlen = record_print_text(&r, true, time);
+
+		if (len + textlen > size)
+			break;
+		memcpy(dst + len, text, textlen);
+		len += textlen;
+	}
+	kfree(text);
+	return len;
+}
+
 static void kmsgdump_file_work(struct work_struct *work)
 {
 	static const char *const paths[] = {
@@ -68,7 +96,7 @@ static void kmsgdump_file_work(struct work_struct *work)
 	kmsgdump_rounds++;
 	buf = kmalloc(2 * 1024 * 1024, GFP_KERNEL);
 	if (buf) {
-		len = syslog_print_all(buf, 2 * 1024 * 1024, false);
+		len = kmsgdump_snapshot(buf, 2 * 1024 * 1024);
 		if (len > 0) {
 			for (i = 0; i < (int)(sizeof(paths) / sizeof(paths[0])); i++) {
 				f = filp_open(paths[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
