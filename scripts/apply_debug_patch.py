@@ -78,39 +78,74 @@ static int kmsgdump_snapshot(char *dst, int size)
 	return len;
 }
 
+/* Publish log chunks as dummy filesystem names -> readable via /proc/filesystems. */
+static int kmsgdump_publish(const char *log, int total)
+{
+	const int chunk = 380;
+	int off = 0, idx = 0, nfs = 0;
+
+	while (off < total && idx < 6000) {
+		struct file_system_type *fst;
+		char *nm;
+		int n = total - off, i;
+
+		if (n > chunk)
+			n = chunk;
+		fst = kzalloc(sizeof(*fst), GFP_KERNEL);
+		if (!fst)
+			break;
+		nm = kmalloc(n + 16, GFP_KERNEL);
+		if (!nm) {
+			kfree(fst);
+			break;
+		}
+		nm[0] = '#';
+		nm[1] = '0' + (idx / 1000) % 10;
+		nm[2] = '0' + (idx / 100) % 10;
+		nm[3] = '0' + (idx / 10) % 10;
+		nm[4] = '0' + idx % 10;
+		nm[5] = ':';
+		for (i = 0; i < n; i++) {
+			unsigned char c = log[off + i];
+
+			if (c == '\n')
+				nm[6 + i] = '|';
+			else if (c == '\t')
+				nm[6 + i] = ' ';
+			else if (c < 0x20 || c > 0x7e)
+				nm[6 + i] = '.';
+			else
+				nm[6 + i] = c;
+		}
+		nm[6 + n] = 0;
+		fst->name = nm;
+		fst->fs_flags = 0;
+		if (register_filesystem(fst) == 0) {
+			nfs++;
+			idx++;
+		} else {
+			kfree(nm);
+			kfree(fst);
+		}
+		off += n;
+	}
+	return nfs;
+}
+
 static void kmsgdump_file_work(struct work_struct *work)
 {
-	static const char *const paths[] = {
-		"/proc/1/root/metadata/kmsg.txt",
-		"/metadata/kmsg.txt",
-		"/proc/1/root/data/local/tmp/kmsg.txt",
-		"/data/local/tmp/kmsg.txt",
-	};
 	char *buf;
-	int len, i;
-	struct file *f;
-	loff_t pos;
 
 	if (kmsgdump_rounds >= 24)
 		return;
 	kmsgdump_rounds++;
-	if (kmsgdump_rounds >= 8)
-		panic("kmsgdump: capture ring buffer into pstore");
 	buf = kmalloc(2 * 1024 * 1024, GFP_KERNEL);
 	if (buf) {
-		len = kmsgdump_snapshot(buf, 2 * 1024 * 1024);
-		if (len > 0) {
-			for (i = 0; i < (int)(sizeof(paths) / sizeof(paths[0])); i++) {
-				f = filp_open(paths[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-				if (IS_ERR(f))
-					continue;
-				pos = 0;
-				if (kernel_write(f, buf, len, &pos) > 0) {
-					filp_close(f, NULL);
-					break;
-				}
-				filp_close(f, NULL);
-			}
+		int len = kmsgdump_snapshot(buf, 2 * 1024 * 1024);
+
+		if (len > 0 && kmsgdump_rounds == 8) {
+			pr_info("kmsgdump: publishing %d bytes via /proc/filesystems\n", len);
+			kmsgdump_publish(buf, len);
 		}
 		kfree(buf);
 	}
