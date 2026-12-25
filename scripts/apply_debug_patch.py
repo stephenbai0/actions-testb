@@ -16,11 +16,12 @@ if "kmsgdump_proc_init" in s:
 
 for hdr in ("<linux/proc_fs.h>", "<linux/fs.h>", "<linux/workqueue.h>", "<linux/jiffies.h>"):
     if hdr not in s:
+        line = "#include " + hdr + "\n"
         inc = "#include <linux/syslog.h>\n"
         if inc in s:
-            s = s.replace(inc, inc + hdr + "\n", 1)
+            s = s.replace(inc, inc + line, 1)
         else:
-            s = hdr + "\n" + s
+            s = line + s
 
 anchor = "static void syslog_clear(void)\n"
 assert anchor in s, "syslog_clear anchor not found"
