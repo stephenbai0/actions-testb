@@ -22,7 +22,7 @@ jobs:
     env:
       CLANG_DIR: ${{ github.workspace }}/clang
       KERNEL_SRC: ${{ github.workspace }}/kernel
-      OUT_DIR: ${{ github.workspace }}/kernel/out
+      OUT_DIR: ${{ github.workspace }}/out
       CLANG_VERSION: r510928
 
     steps:
@@ -63,6 +63,8 @@ jobs:
           cd "$KERNEL_SRC"
           git log -1 --oneline
           head -8 Makefile
+          # 防止 git tree 被标记为 dirty 导致 UTS_RELEASE 尾随 '+'
+          touch "$KERNEL_SRC/.scmversion"
 
       - name: Prepare defconfig
         run: |
