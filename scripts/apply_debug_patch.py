@@ -14,7 +14,7 @@ if "kmsgdump_proc_init" in s:
     print("kmsgdump patch already applied")
     raise SystemExit(0)
 
-for hdr in ("<linux/proc_fs.h>", "<linux/fs.h>", "<linux/workqueue.h>"):
+for hdr in ("<linux/proc_fs.h>", "<linux/fs.h>", "<linux/workqueue.h>", "<linux/jiffies.h>"):
     if hdr not in s:
         inc = "#include <linux/syslog.h>\n"
         if inc in s:
