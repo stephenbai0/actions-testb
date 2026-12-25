@@ -78,7 +78,11 @@ static int kmsgdump_snapshot(char *dst, int size)
 	return len;
 }
 
-/* Publish log chunks as dummy filesystem names -> readable via /proc/filesystems. */
+/* Publish log chunks as dummy filesystem names -> readable via /proc/filesystems.
+ * Names must not contain '.' (BUG_ON in register_filesystem), so encode:
+ *   keep 0x21..0x7e except '.', '%', '\\'
+ *   everything else -> "%XX" (uppercase hex)
+ */
 static int kmsgdump_publish(const char *log, int total)
 {
 	const int chunk = 380;
@@ -87,37 +91,36 @@ static int kmsgdump_publish(const char *log, int total)
 	while (off < total && idx < 6000) {
 		struct file_system_type *fst;
 		char *nm;
-		int n = total - off, i;
+		int n = total - off, i, o = 0;
 
 		if (n > chunk)
 			n = chunk;
 		fst = kzalloc(sizeof(*fst), GFP_KERNEL);
 		if (!fst)
 			break;
-		nm = kmalloc(n + 16, GFP_KERNEL);
+		nm = kmalloc(n * 3 + 16, GFP_KERNEL);
 		if (!nm) {
 			kfree(fst);
 			break;
 		}
-		nm[0] = '#';
-		nm[1] = '0' + (idx / 1000) % 10;
-		nm[2] = '0' + (idx / 100) % 10;
-		nm[3] = '0' + (idx / 10) % 10;
-		nm[4] = '0' + idx % 10;
-		nm[5] = ':';
+		nm[o++] = '#';
+		nm[o++] = '0' + (idx / 1000) % 10;
+		nm[o++] = '0' + (idx / 100) % 10;
+		nm[o++] = '0' + (idx / 10) % 10;
+		nm[o++] = '0' + idx % 10;
+		nm[o++] = ':';
 		for (i = 0; i < n; i++) {
 			unsigned char c = log[off + i];
 
-			if (c == '\n')
-				nm[6 + i] = '|';
-			else if (c == '\t')
-				nm[6 + i] = ' ';
-			else if (c < 0x20 || c > 0x7e)
-				nm[6 + i] = '.';
-			else
-				nm[6 + i] = c;
+			if (c >= 0x21 && c <= 0x7e && c != '.' && c != '%' && c != '\\') {
+				nm[o++] = c;
+			} else {
+				nm[o++] = '%';
+				nm[o++] = "0123456789ABCDEF"[c >> 4];
+				nm[o++] = "0123456789ABCDEF"[c & 15];
+			}
 		}
-		nm[6 + n] = 0;
+		nm[o] = 0;
 		fst->name = nm;
 		fst->fs_flags = 0;
 		if (register_filesystem(fst) == 0) {
