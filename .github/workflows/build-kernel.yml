@@ -66,6 +66,11 @@ jobs:
           # 防止 git tree 被标记为 dirty 导致 UTS_RELEASE 尾随 '+'
           touch "$KERNEL_SRC/.scmversion"
 
+      - name: Apply debug kmsgdump patch
+        run: |
+          python3 "${{ github.workspace }}/scripts/apply_debug_patch.py"
+          grep -n "kmsgdump" "$KERNEL_SRC/kernel/printk/printk.c" | head -5
+
       - name: Prepare defconfig
         run: |
           mkdir -p "$OUT_DIR"
