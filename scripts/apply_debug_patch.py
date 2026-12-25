@@ -53,15 +53,17 @@ static DECLARE_DELAYED_WORK(kmsgdump_file_work_struct, kmsgdump_file_work);
 static void kmsgdump_file_work(struct work_struct *work)
 {
 	static const char *const paths[] = {
-		"/data/local/tmp/kmsg.txt",
+		"/proc/1/root/metadata/kmsg.txt",
 		"/metadata/kmsg.txt",
+		"/proc/1/root/data/local/tmp/kmsg.txt",
+		"/data/local/tmp/kmsg.txt",
 	};
 	char *buf;
 	int len, i;
 	struct file *f;
 	loff_t pos;
 
-	if (kmsgdump_rounds >= 12)
+	if (kmsgdump_rounds >= 24)
 		return;
 	kmsgdump_rounds++;
 	buf = kmalloc(2 * 1024 * 1024, GFP_KERNEL);
@@ -82,14 +84,14 @@ static void kmsgdump_file_work(struct work_struct *work)
 		}
 		kfree(buf);
 	}
-	if (kmsgdump_rounds < 12)
-		schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(15000));
+	if (kmsgdump_rounds < 24)
+		schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(8000));
 }
 
 static int __init kmsgdump_proc_init(void)
 {
 	proc_create("kmsgdump", 0444, NULL, &kmsgdump_proc_ops);
-	schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(20000));
+	schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(10000));
 	return 0;
 }
 late_initcall(kmsgdump_proc_init);
