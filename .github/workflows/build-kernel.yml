@@ -31,10 +31,11 @@ jobs:
 
       - name: Add swap (avoid OOM on 7GB runner)
         run: |
-          sudo fallocate -l 10G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          free -h
+          sudo fallocate -l 10G /swapfile_wb || sudo dd if=/dev/zero of=/swapfile_wb bs=1M count=10240 status=none
+          sudo chmod 600 /swapfile_wb
+          sudo mkswap /swapfile_wb
+          sudo swapon /swapfile_wb
           free -h
 
       - name: Install host dependencies
