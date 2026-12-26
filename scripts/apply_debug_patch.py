@@ -1167,9 +1167,28 @@ if p.exists():
         shim = r'''
 /* ---- wb mi_display brightness_clone shim ---- */
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+#include <linux/security.h>
+#include <linux/uidgid.h>
 static struct class *wb_mi_disp_class;
 static struct device *wb_mi_disp_dev;
 static int wb_mi_last_raw = -1;
+
+/* Vendor HAL (hal_graphics_composer_default) may only write
+ * u:object_r:vendor_sysfs_graphics:s0 sysfs files.  The dynamically created
+ * mi_display class has no genfscon rule, so label its attributes explicitly.
+ */
+static void wb_mi_label(const char *path)
+{
+	struct file *f = filp_open(path, O_RDONLY, 0);
+	static const char ctx[] = "u:object_r:vendor_sysfs_graphics:s0";
+	if (!IS_ERR(f)) {
+		struct inode *in = file_inode(f);
+		security_inode_notifysecctx(in, (void *)ctx, sizeof(ctx) - 1);
+		in->i_uid = make_kuid(&init_user_ns, 1000);
+		in->i_gid = make_kgid(&init_user_ns, 1000);
+		filp_close(f, NULL);
+	}
+}
 
 static ssize_t brightness_clone_show(struct device *d,
 				     struct device_attribute *a, char *buf)
@@ -1239,6 +1258,9 @@ static void wb_mi_disp_init(void)
 	device_create_file(wb_mi_disp_dev, &dev_attr_brightness_clone);
 	device_create_file(wb_mi_disp_dev, &dev_attr_max_brightness_clone);
 	device_create_file(wb_mi_disp_dev, &dev_attr_normal_max_brightness_clone);
+	wb_mi_label("/sys/class/mi_display/disp-DSI-0/brightness_clone");
+	wb_mi_label("/sys/class/mi_display/disp-DSI-0/max_brightness_clone");
+	wb_mi_label("/sys/class/mi_display/disp-DSI-0/normal_max_brightness_clone");
 }
 
 static void wb_mi_disp_exit(void)
