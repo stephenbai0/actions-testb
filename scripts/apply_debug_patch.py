@@ -27,6 +27,12 @@ def once(s, old, new, what):
     return s.replace(old, new)
 
 
+def add_extern_top(s, decls):
+    idx = s.find("\n#include ")
+    assert idx > 0, "no include found"
+    return s[:idx + 1] + decls + s[idx + 1:]
+
+
 # --------------------------------------------------------------------------
 # 1. printk.c : kmsgdump + heartbeat + global counters
 # --------------------------------------------------------------------------
@@ -280,6 +286,7 @@ static int wb_real_atomic_ioctl(struct drm_device *dev,
 {
 '''
     s = once(s, a, w, "drm_mode_atomic_ioctl")
+    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\n")
     p.write_text(s, encoding="utf8")
     print("patched", p)
 else:
@@ -343,6 +350,7 @@ static int wb_real_atomic_commit(struct drm_atomic_state *state)
 {
 '''
     s = once(s, a, w, "drm_atomic_commit")
+    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\n")
     p.write_text(s, encoding="utf8")
     print("patched", p)
 else:
@@ -357,8 +365,7 @@ s = p.read_text(encoding="utf8")
 if "wb_real_vblank_on" not in s:
     s = once(s,
         "\nvoid drm_crtc_vblank_off(struct drm_crtc *crtc)\n{\n",
-        r'''extern unsigned long long wb_dbg[64];
-static void wb_real_vblank_off(struct drm_crtc *crtc);
+        r'''static void wb_real_vblank_off(struct drm_crtc *crtc);
 void drm_crtc_vblank_off(struct drm_crtc *crtc)
 {
 	wb_dbg[29]++;
@@ -472,6 +479,7 @@ int drm_vblank_get(struct drm_device *dev, unsigned int pipe)
 static int wb_real_vblank_get(struct drm_device *dev, unsigned int pipe)
 {
 ''', "drm_vblank_get")
+    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\n")
     p.write_text(s, encoding="utf8")
     print("patched", p)
 else:
@@ -485,9 +493,7 @@ p = src / "drivers" / "video" / "backlight" / "backlight.c"
 s = p.read_text(encoding="utf8")
 if "wb_real_bl_register" not in s:
     a = "\nstruct backlight_device *backlight_device_register(const char *name,\n\tstruct device *parent, void *devdata, const struct backlight_ops *ops,\n\tconst struct backlight_properties *props)\n{\n"
-    w = r'''extern unsigned long long wb_dbg[64];
-extern char wb_bl_name[32];
-static struct backlight_device *wb_real_bl_register(const char *name,
+    w = r'''static struct backlight_device *wb_real_bl_register(const char *name,
 	struct device *parent, void *devdata, const struct backlight_ops *ops,
 	const struct backlight_properties *props);
 struct backlight_device *backlight_device_register(const char *name,
@@ -549,6 +555,7 @@ static int wb_real_bl_set_brightness(struct backlight_device *bd,
     a3 = "unsigned long power, old_power;\n\n\trc = kstrtoul(buf, 0, &power);\n\tif (rc)\n\t\treturn rc;\n"
     w3 = "unsigned long power, old_power;\n\n\trc = kstrtoul(buf, 0, &power);\n\tif (rc)\n\t\treturn rc;\n\twb_dbg[47]++;\n\twb_dbg[55] = power;\n"
     s = once(s, a3, w3, "bl_power_store")
+    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\nextern char wb_bl_name[32];\n")
     p.write_text(s, encoding="utf8")
     print("patched", p)
 else:
@@ -563,9 +570,7 @@ s = p.read_text(encoding="utf8")
 if "wb_sz_convert" not in s:
     if "<linux/slab.h>" not in s:
         s = s.replace("#include <linux/uaccess.h>\n", "#include <linux/uaccess.h>\n#include <linux/slab.h>\n", 1)
-    helper = r'''extern unsigned long long wb_dbg[64];
-
-/* Legacy (5.10 display HAL) sixzone blob: u32 flags, 256-point LUT */
+    helper = r'''/* Legacy (5.10 display HAL) sixzone blob: u32 flags, 256-point LUT */
 struct wb_sz_old {
 	__u32 flags;
 	__u32 threshold;
@@ -660,6 +665,7 @@ static void wb_sz_convert(const void *src, void *dst)
 	}
 '''
     s = once(s, old_body, new_body, "createblob body")
+    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\n")
     p.write_text(s, encoding="utf8")
     print("patched", p)
 else:
