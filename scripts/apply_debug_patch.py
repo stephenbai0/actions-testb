@@ -570,7 +570,12 @@ s = p.read_text(encoding="utf8")
 if "wb_sz_convert" not in s:
     if "<linux/slab.h>" not in s:
         s = s.replace("#include <linux/uaccess.h>\n", "#include <linux/uaccess.h>\n#include <linux/slab.h>\n", 1)
-    helper = r'''/* Legacy (5.10 display HAL) sixzone blob: u32 flags, 256-point LUT */
+    helper = r'''struct wb_sz_curve {
+	__u32 p1;
+	__u32 p0;
+};
+
+/* Legacy (5.10 display HAL) sixzone blob: u32 flags, 256-point LUT */
 struct wb_sz_old {
 	__u32 flags;
 	__u32 threshold;
@@ -578,10 +583,7 @@ struct wb_sz_old {
 	__u32 adjust_p1;
 	__u32 sat_hold;
 	__u32 val_hold;
-	struct {
-		__u32 p1;
-		__u32 p0;
-	} curve[256];
+	struct wb_sz_curve curve[256];
 	__u32 sat_adjust_p0;
 	__u32 sat_adjust_p1;
 	__u32 curve_p2[256];
@@ -595,10 +597,7 @@ struct wb_sz_new {
 	__u32 adjust_p1;
 	__u32 sat_hold;
 	__u32 val_hold;
-	struct {
-		__u32 p1;
-		__u32 p0;
-	} curve[384];
+	struct wb_sz_curve curve[384];
 	__u32 sat_adjust_p0;
 	__u32 sat_adjust_p1;
 	__u32 curve_p2[384];
