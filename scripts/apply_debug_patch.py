@@ -1116,4 +1116,20 @@ if p.exists():
 else:
     print("fts.c NOT FOUND at", p)
 
+# --------------------------------------------------------------------------
+# 11. ftsHardware.h : lower SPI clock 12MHz (cupid driver) -> 7MHz (unicorn stock)
+# --------------------------------------------------------------------------
+p = src / "drivers" / "input" / "touchscreen" / "fts_spi" / "fts_lib" / "ftsHardware.h"
+if p.exists():
+    s = p.read_text(encoding="utf8")
+    old = "#define SPI_CLOCK_FREQ 12000000"
+    if old in s:
+        s = s.replace(old, "#define SPI_CLOCK_FREQ 7000000", 1)
+        p.write_text(s, encoding="utf8")
+        print("patched", p, "(spi 7MHz)")
+    else:
+        print("ftsHardware.h: spi clock already 7MHz or pattern not found")
+else:
+    print("ftsHardware.h NOT FOUND at", p)
+
 print("ALL PATCHES APPLIED")
