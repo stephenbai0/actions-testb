@@ -670,4 +670,232 @@ static void wb_sz_convert(const void *src, void *dst)
 else:
     print("drm_property sixzone compat already present")
 
+# --------------------------------------------------------------------------
+# 7. printk.c extras : wb_dbg2, GPIO sampling, input/SPI counters heartbeat
+# --------------------------------------------------------------------------
+p = src / "kernel" / "printk" / "printk.c"
+s = p.read_text(encoding="utf8")
+if "wb_dbg2[32]" not in s:
+    s = once(s, "unsigned long long wb_dbg[64];\n",
+             "unsigned long long wb_dbg[64];\nunsigned long long wb_dbg2[32];\nstatic int wb_touch_state;\n",
+             "wb_dbg2 decl")
+if "#include <linux/gpio.h>\n" not in s:
+    marker = "/* ---- begin kmsgdump debug proc entry ---- */\n"
+    s = once(s, marker,
+             "#include <linux/gpio.h>\n#include <linux/delay.h>\n#include <linux/spi/spi.h>\n"
+             "#include <linux/of.h>\n#include <linux/device.h>\n#include <linux/uaccess.h>\n" + marker,
+             "printk extra includes")
+if "wb4 inall=" not in s:
+    old_hb = "\t\twb_dbg[55], wb_dbg[57], wb_bl_name);\n}\n"
+    new_hb = (
+        "\t\twb_dbg[55], wb_dbg[57], wb_bl_name);\n"
+        "\tif (gpio_is_valid(533))\n"
+        "\t\twb_dbg[60] = (int)gpio_get_value(533);\n"
+        "\tif (gpio_is_valid(532))\n"
+        "\t\twb_dbg[61] = (int)gpio_get_value(532);\n"
+        "\t{\n"
+        "\t\tint wb_i, wb_hi = 0, wb_n = 200;\n"
+        "\n"
+        "\t\tfor (wb_i = 0; wb_i < wb_n; wb_i++) {\n"
+        "\t\t\tif (gpio_is_valid(533) && gpio_get_value(533))\n"
+        "\t\t\t\twb_hi++;\n"
+        "\t\t\tudelay(5);\n"
+        "\t\t}\n"
+        "\t\twb_dbg2[10] = wb_hi;\n"
+        "\t\twb_dbg2[11] = wb_n;\n"
+        "\t}\n"
+        '\tpr_info("wb4 inall=%llu infts=%llu dispfts=%llu intlvl=%d rstlvl=%d hi=%llu/%llu\\n",\n'
+        "\t\twb_dbg[59], wb_dbg[58], wb_dbg2[9], (int)wb_dbg[60], (int)wb_dbg[61],\n"
+        "\t\twb_dbg2[10], wb_dbg2[11]);\n"
+        '\tpr_info("wb5 spi=%llu spifts=%llu spierr=%llu f87=%llu f87nz=%llu f87last=%016llx sm=%llu smlast=%08llx state=%d\\n",\n'
+        "\t\twb_dbg2[0], wb_dbg2[1], wb_dbg2[2], wb_dbg2[4], wb_dbg2[5],\n"
+        "\t\twb_dbg2[6], wb_dbg2[7], wb_dbg2[8] & 0xffffffffULL, wb_touch_state);\n"
+        "}\n"
+    )
+    s = once(s, old_hb, new_hb, "heartbeat tail")
+if "wbtouch_proc_ops" not in s:
+    anchor = "late_initcall(kmsgdump_proc_init);\n"
+    code = r'''
+/* ---- wbtouch diagnostic proc (/proc/wbtouch, 0666) ---- */
+static int wb_match_fts_dev(struct device *dev, const void *data)
+{
+	return dev->of_node && of_device_is_compatible(dev->of_node, "st,spi");
+}
+
+static void wbtouch_work_fn(struct work_struct *work)
+{
+	struct device *d;
+	int r;
+
+	d = bus_find_device(&spi_bus_type, NULL, NULL, wb_match_fts_dev);
+	if (!d) {
+		wb_touch_state = 1;
+		return;
+	}
+	wb_touch_state = 2;
+	device_release_driver(d);
+	wb_touch_state = 3;
+	msleep(300);
+	r = device_attach(d);
+	wb_touch_state = 100 + r;
+	put_device(d);
+}
+static DECLARE_WORK(wbtouch_work, wbtouch_work_fn);
+
+static ssize_t wbtouch_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
+{
+	char b[160];
+	int n = snprintf(b, sizeof(b),
+			 "state=%d int=%d rst=%d hi=%llu/%llu spi=%llu spifts=%llu err=%llu f87=%llu f87nz=%llu f87last=%016llx\n",
+			 wb_touch_state, (int)wb_dbg[60], (int)wb_dbg[61],
+			 wb_dbg2[10], wb_dbg2[11], wb_dbg2[0], wb_dbg2[1],
+			 wb_dbg2[2], wb_dbg2[4], wb_dbg2[5], wb_dbg2[6]);
+
+	return simple_read_from_buffer(buf, count, ppos, b, n);
+}
+
+static ssize_t wbtouch_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
+{
+	char c;
+
+	if (count < 1)
+		return count;
+	if (copy_from_user(&c, buf, 1))
+		return -EFAULT;
+	if (c == 'r') {
+		wb_touch_state = 0;
+		schedule_work(&wbtouch_work);
+	}
+	return count;
+}
+
+static const struct proc_ops wbtouch_proc_ops = {
+	.proc_read = wbtouch_read,
+	.proc_write = wbtouch_write,
+	.proc_lseek = default_llseek,
+};
+
+static int __init wbtouch_proc_init(void)
+{
+	proc_create("wbtouch", 0666, NULL, &wbtouch_proc_ops);
+	return 0;
+}
+late_initcall(wbtouch_proc_init);
+'''
+    s = once(s, anchor, code + anchor, "late_initcall anchor")
+p.write_text(s, encoding="utf8")
+print("patched", p, "(extras)")
+
+# --------------------------------------------------------------------------
+# 8. drivers/spi/spi.c : trace FTS spi_sync (0x87 FIFO read, 0xA0 scan mode)
+# --------------------------------------------------------------------------
+p = src / "drivers" / "spi" / "spi.c"
+s = p.read_text(encoding="utf8")
+if "wb_spi_trace" not in s:
+    helper = r'''extern unsigned long long wb_dbg[64];
+extern unsigned long long wb_dbg2[32];
+static void wb_spi_trace(struct spi_device *spi, struct spi_message *msg, int ret)
+{
+	struct spi_transfer *xfer, *t1 = NULL, *t2 = NULL;
+	int n = 0;
+	const u8 *p;
+
+	if (!msg)
+		return;
+	wb_dbg2[0]++;
+	if (!spi->dev.of_node || !of_device_is_compatible(spi->dev.of_node, "st,spi"))
+		return;
+	wb_dbg2[1]++;
+	if (ret)
+		wb_dbg2[2]++;
+	list_for_each_entry(xfer, &msg->transfers, transfer_list) {
+		if (n == 0)
+			t1 = xfer;
+		else if (n == 1)
+			t2 = xfer;
+		n++;
+	}
+	if (!t1 || !t1->tx_buf || !t1->len)
+		return;
+	p = t1->tx_buf;
+	if (p[0] == 0x87 && ret == 0) {
+		wb_dbg2[4]++;
+		if (t2 && t2->rx_buf && t2->len >= 8) {
+			const u8 *q = t2->rx_buf;
+			u64 v = 0;
+			int i, nz = 0;
+
+			for (i = 0; i < 8; i++) {
+				v = (v << 8) | q[i];
+				if (q[i])
+					nz++;
+			}
+			if (nz)
+				wb_dbg2[5]++;
+			wb_dbg2[6] = v;
+		}
+	}
+	if (p[0] == 0xA0 && t1->len >= 2) {
+		wb_dbg2[7]++;
+		wb_dbg2[8] = ((u64)p[0] << 16) | ((u64)p[1] << 8) |
+			     (t1->len >= 3 ? p[2] : 0);
+	}
+}
+
+'''
+    a = ("int spi_sync(struct spi_device *spi, struct spi_message *message)\n{\n\tint ret;\n\n"
+         "\tmutex_lock(&spi->controller->bus_lock_mutex);\n"
+         "\tret = __spi_sync(spi, message);\n"
+         "\tmutex_unlock(&spi->controller->bus_lock_mutex);\n\n"
+         "\treturn ret;\n}\n")
+    b = ("int spi_sync(struct spi_device *spi, struct spi_message *message)\n{\n\tint ret;\n\n"
+         "\tmutex_lock(&spi->controller->bus_lock_mutex);\n"
+         "\tret = __spi_sync(spi, message);\n"
+         "\twb_spi_trace(spi, message, ret);\n"
+         "\tmutex_unlock(&spi->controller->bus_lock_mutex);\n\n"
+         "\treturn ret;\n}\n")
+    s = once(s, a, b, "spi_sync body")
+    s = once(s, "int spi_sync(struct spi_device *spi, struct spi_message *message)\n{",
+             "#include <linux/of.h>\n" + helper +
+             "int spi_sync(struct spi_device *spi, struct spi_message *message)\n{",
+             "spi_sync header")
+    p.write_text(s, encoding="utf8")
+    print("patched", p)
+else:
+    print("spi.c already patched")
+
+# --------------------------------------------------------------------------
+# 9. drivers/input/input.c : count input events (all + fts)
+# --------------------------------------------------------------------------
+p = src / "drivers" / "input" / "input.c"
+s = p.read_text(encoding="utf8")
+if "wb_is_fts" not in s:
+    a = ("void input_handle_event(struct input_dev *dev,\n"
+         "\t\t\tunsigned int type, unsigned int code, int value)\n{\n"
+         "\tint disposition;\n\n"
+         "\tlockdep_assert_held(&dev->event_lock);\n\n"
+         "\tdisposition = input_get_disposition(dev, type, code, &value);\n")
+    b = ("void input_handle_event(struct input_dev *dev,\n"
+         "\t\t\tunsigned int type, unsigned int code, int value)\n{\n"
+         "\tint disposition;\n"
+         "\tbool wb_is_fts = false;\n\n"
+         "\tlockdep_assert_held(&dev->event_lock);\n"
+         "\twb_dbg[59]++;\n"
+         "\tif (dev->name && strcmp(dev->name, \"fts\") == 0) {\n"
+         "\t\twb_is_fts = true;\n"
+         "\t\twb_dbg[58]++;\n"
+         "\t}\n\n"
+         "\tdisposition = input_get_disposition(dev, type, code, &value);\n"
+         "\tif (wb_is_fts && disposition != INPUT_IGNORE_EVENT)\n"
+         "\t\twb_dbg2[9]++;\n")
+    s = once(s, a, b, "input_handle_event body")
+    if "#include <linux/string.h>\n" not in s:
+        s = once(s, "#include <linux/module.h>\n",
+                 "#include <linux/module.h>\n#include <linux/string.h>\n", "input string.h")
+    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\nextern unsigned long long wb_dbg2[32];\n")
+    p.write_text(s, encoding="utf8")
+    print("patched", p)
+else:
+    print("input.c already patched")
+
 print("ALL PATCHES APPLIED")
