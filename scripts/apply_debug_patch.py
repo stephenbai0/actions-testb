@@ -1,33 +1,54 @@
 #!/usr/bin/env python3
-"""Inject debug kernel log dump helpers into kernel/printk/printk.c (idempotent).
+"""Inject debug/diagnostic patches into the DoraCore 6.6 kernel tree (idempotent).
 
-1. /proc/kmsgdump    : read kernel ring buffer (may be blocked by SELinux for shell)
-2. delayed workqueue : every 6s snapshots the ring buffer and publishes it in rounds
-                       1..4 as dummy filesystem names readable via /proc/filesystems
+1. kernel/printk/printk.c
+   - /proc/kmsgdump   : read kernel ring buffer (may be blocked by SELinux)
+   - delayed workqueue: every 6s, print heartbeat counters and snapshot the ring
+                        buffer, publishing it in rounds 1..16 as dummy filesystem
+                        names readable via /proc/filesystems
+   - global counters  : unsigned long long wb_dbg[64] + char wb_bl_name[32]
+2. drivers/gpu/drm/drm_atomic_uapi.c : atomic ioctl call/return counters
+3. drivers/gpu/drm/drm_atomic.c     : drm_atomic_commit state + return counters
+4. drivers/gpu/drm/drm_vblank.c     : vblank on/off/handle/enable/get counters
+5. drivers/video/backlight/backlight.c : backlight register/set-brightness probes
+6. drivers/gpu/drm/drm_property.c   : compat shim - expand 3104-byte legacy
+   sixzone blob (5.10 HAL layout: u32 flags, 256 LUT) to the 6.6 layout
+   (4648 bytes: u64 flags, 384 LUT, curve_p2[384]) on CREATE_BLOB
 """
 import os
 from pathlib import Path
 
 src = Path(os.environ.get("KERNEL_SRC", "."))
+
+
+def once(s, old, new, what):
+    assert old in s, f"anchor not found: {what}"
+    assert s.count(old) == 1, f"anchor not unique ({s.count(old)}): {what}"
+    return s.replace(old, new)
+
+
+# --------------------------------------------------------------------------
+# 1. printk.c : kmsgdump + heartbeat + global counters
+# --------------------------------------------------------------------------
 p = src / "kernel" / "printk" / "printk.c"
 s = p.read_text(encoding="utf8")
-if "kmsgdump_proc_init" in s:
-    print("kmsgdump patch already applied")
-    raise SystemExit(0)
+if "kmsgdump_proc_init" not in s:
+    for hdr in ("<linux/proc_fs.h>", "<linux/fs.h>", "<linux/workqueue.h>", "<linux/jiffies.h>", "<linux/vmalloc.h>"):
+        if hdr not in s:
+            line = "#include " + hdr + "\n"
+            inc = "#include <linux/syslog.h>\n"
+            if inc in s:
+                s = s.replace(inc, inc + line, 1)
+            else:
+                s = line + s
 
-for hdr in ("<linux/proc_fs.h>", "<linux/fs.h>", "<linux/workqueue.h>", "<linux/jiffies.h>", "<linux/vmalloc.h>"):
-    if hdr not in s:
-        line = "#include " + hdr + "\n"
-        inc = "#include <linux/syslog.h>\n"
-        if inc in s:
-            s = s.replace(inc, inc + line, 1)
-        else:
-            s = line + s
+    anchor = "static void syslog_clear(void)\n"
+    assert anchor in s, "syslog_clear anchor not found"
 
-anchor = "static void syslog_clear(void)\n"
-assert anchor in s, "syslog_clear anchor not found"
+    block = r'''/* ---- begin kmsgdump debug proc entry ---- */
+unsigned long long wb_dbg[64];
+char wb_bl_name[32] = "none";
 
-block = r'''/* ---- begin kmsgdump debug proc entry ---- */
 static ssize_t kmsgdump_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 	int len;
@@ -97,6 +118,26 @@ static void kmsgdump_mark(const char *s)
 	}
 }
 
+static void kmsgdump_heartbeat(int round)
+{
+	pr_info("wb0 r=%d ioctl=%llu t=%llu nb=%llu blk=%llu err=%llu dead=%llu last=%d flags=%llu nobjs=%llu\n",
+		round, wb_dbg[0], wb_dbg[1], wb_dbg[2], wb_dbg[3], wb_dbg[4],
+		wb_dbg[5], (int)wb_dbg[6], wb_dbg[7], wb_dbg[8]);
+	pr_info("wb1 commit=%llu fail=%llu last=%d ncrtc=%llu nconn=%llu npl=%llu mask=%llx crtc=%llu act=%llu en=%llu mchg=%llu cchg=%llu hd=%llu vd=%llu clk=%llu con=%llu concrtc=%llu\n",
+		wb_dbg[10], wb_dbg[11], (int)wb_dbg[12], wb_dbg[13], wb_dbg[14],
+		wb_dbg[15], wb_dbg[16], wb_dbg[17], wb_dbg[18], wb_dbg[19],
+		wb_dbg[20], wb_dbg[24], wb_dbg[21], wb_dbg[22], wb_dbg[23],
+		wb_dbg[25], wb_dbg[26]);
+	pr_info("wb2 vbon=%llu vboff=%llu vbh=%llu vbh1=%llu vben=%llu veret=%d vbdis=%llu vbev=%llu vbget=%llu vgetret=%d vbrawget=%llu pipes=%llu,%llu,%llu\n",
+		wb_dbg[28], wb_dbg[29], wb_dbg[30], wb_dbg[39], wb_dbg[31],
+		(int)wb_dbg[35], wb_dbg[32], wb_dbg[33], wb_dbg[34],
+		(int)wb_dbg[40], wb_dbg[27], wb_dbg[36], wb_dbg[37], wb_dbg[38]);
+	pr_info("wb3 blreg=%llu regok=%llu blset=%llu blpwrwr=%llu br=%llu max=%llu pwr=%llu st=%llu initbr=%llu blret=%d pwrval=%llu szconv=%llu name=%s\n",
+		wb_dbg[45], wb_dbg[48], wb_dbg[46], wb_dbg[47], wb_dbg[49],
+		wb_dbg[50], wb_dbg[51], wb_dbg[52], wb_dbg[54], (int)wb_dbg[53],
+		wb_dbg[55], wb_dbg[57], wb_bl_name);
+}
+
 /* Publish log chunks as dummy filesystem names -> readable via /proc/filesystems.
  * Names must not contain '.' (BUG_ON in register_filesystem), so encode:
  *   keep 0x21..0x7e except '.', '%', '\\'
@@ -161,21 +202,25 @@ static void kmsgdump_file_work(struct work_struct *work)
 {
 	char *buf;
 
-	if (kmsgdump_rounds >= 24)
+	if (kmsgdump_rounds >= 16)
 		return;
 	kmsgdump_rounds++;
 	kmsgdump_mark("kmsgdump_round");
+	kmsgdump_heartbeat(kmsgdump_rounds);
 	buf = vmalloc(12 * 1024 * 1024);
 	if (buf) {
 		int len = kmsgdump_snapshot(buf, 12 * 1024 * 1024);
 
-		if (len > 0 && kmsgdump_rounds >= 1 && kmsgdump_rounds <= 4) {
-			pr_info("kmsgdump: round %d publishing %d bytes\n", kmsgdump_rounds, len);
-			kmsgdump_publish(buf, len, kmsgdump_rounds);
+		if (len > 0) {
+			int start = 0;
+
+			if (len > 1500000)
+				start = len - 1500000;
+			kmsgdump_publish(buf + start, len - start, kmsgdump_rounds);
 		}
 		vfree(buf);
 	}
-	if (kmsgdump_rounds < 24)
+	if (kmsgdump_rounds < 16)
 		schedule_delayed_work(&kmsgdump_file_work_struct, msecs_to_jiffies(6000));
 }
 
@@ -190,7 +235,434 @@ late_initcall(kmsgdump_proc_init);
 /* ---- end kmsgdump debug proc entry ---- */
 
 '''
+    s = s.replace(anchor, block + anchor, 1)
+    p.write_text(s, encoding="utf8")
+    print("patched", p)
+else:
+    print("kmsgdump already present, skip printk.c")
 
-s = s.replace(anchor, block + anchor, 1)
-p.write_text(s, encoding="utf8")
-print("kmsgdump patch applied to", p)
+
+# --------------------------------------------------------------------------
+# 2. drm_atomic_uapi.c : wrap drm_mode_atomic_ioctl
+# --------------------------------------------------------------------------
+p = src / "drivers" / "gpu" / "drm" / "drm_atomic_uapi.c"
+s = p.read_text(encoding="utf8")
+if "wb_real_atomic_ioctl" not in s:
+    a = "int drm_mode_atomic_ioctl(struct drm_device *dev,\n\t\t\t  void *data, struct drm_file *file_priv)\n{\n"
+    w = r'''extern unsigned long long wb_dbg[64];
+static int wb_real_atomic_ioctl(struct drm_device *dev, void *data,
+				struct drm_file *file_priv);
+int drm_mode_atomic_ioctl(struct drm_device *dev,
+			  void *data, struct drm_file *file_priv)
+{
+	struct drm_mode_atomic *wb_arg = data;
+	long long wb_r;
+
+	wb_dbg[0]++;
+	if (wb_arg->flags & DRM_MODE_ATOMIC_TEST_ONLY)
+		wb_dbg[1]++;
+	else if (wb_arg->flags & DRM_MODE_ATOMIC_NONBLOCK)
+		wb_dbg[2]++;
+	else
+		wb_dbg[3]++;
+	wb_dbg[7] = wb_arg->flags;
+	wb_dbg[8] = wb_arg->count_objs;
+	wb_r = wb_real_atomic_ioctl(dev, data, file_priv);
+	wb_dbg[6] = (unsigned int)wb_r;
+	if (wb_r < 0)
+		wb_dbg[4]++;
+	if (wb_r == -EDEADLK)
+		wb_dbg[5]++;
+	return wb_r;
+}
+static int wb_real_atomic_ioctl(struct drm_device *dev,
+			  void *data, struct drm_file *file_priv)
+{
+'''
+    s = once(s, a, w, "drm_mode_atomic_ioctl")
+    p.write_text(s, encoding="utf8")
+    print("patched", p)
+else:
+    print("atomic uapi already wrapped")
+
+
+# --------------------------------------------------------------------------
+# 3. drm_atomic.c : wrap drm_atomic_commit
+# --------------------------------------------------------------------------
+p = src / "drivers" / "gpu" / "drm" / "drm_atomic.c"
+s = p.read_text(encoding="utf8")
+if "wb_real_atomic_commit" not in s:
+    a = "int drm_atomic_commit(struct drm_atomic_state *state)\n{\n"
+    w = r'''extern unsigned long long wb_dbg[64];
+static int wb_real_atomic_commit(struct drm_atomic_state *state);
+int drm_atomic_commit(struct drm_atomic_state *state)
+{
+	struct drm_crtc *wb_crtc;
+	struct drm_crtc_state *wb_cs;
+	struct drm_connector *wb_conn;
+	struct drm_connector_state *wb_cos;
+	struct drm_plane *wb_plane;
+	struct drm_plane_state *wb_ps;
+	unsigned long long wb_mask = 0;
+	unsigned int wb_ncrtc = 0, wb_nconn = 0, wb_nplane = 0;
+	long long wb_r;
+	int wb_k;
+
+	wb_dbg[10]++;
+	for_each_new_crtc_in_state(state, wb_crtc, wb_cs, wb_k) {
+		wb_ncrtc++;
+		wb_mask |= 1ULL << drm_crtc_index(wb_crtc);
+		wb_dbg[17] = wb_crtc->base.id;
+		wb_dbg[18] = wb_cs->active;
+		wb_dbg[19] = wb_cs->enable;
+		wb_dbg[20] = wb_cs->mode_changed;
+		wb_dbg[21] = wb_cs->mode.hdisplay;
+		wb_dbg[22] = wb_cs->mode.vdisplay;
+		wb_dbg[23] = wb_cs->mode.clock;
+		wb_dbg[24] = wb_cs->connectors_changed;
+	}
+	for_each_new_connector_in_state(state, wb_conn, wb_cos, wb_k) {
+		wb_nconn++;
+		wb_dbg[25] = wb_conn->base.id;
+		wb_dbg[26] = wb_cos->crtc ? (drm_crtc_index(wb_cos->crtc) + 1) : 0;
+	}
+	for_each_new_plane_in_state(state, wb_plane, wb_ps, wb_k) {
+		wb_nplane++;
+	}
+	wb_dbg[13] = wb_ncrtc;
+	wb_dbg[14] = wb_nconn;
+	wb_dbg[15] = wb_nplane;
+	wb_dbg[16] = wb_mask;
+	wb_r = wb_real_atomic_commit(state);
+	wb_dbg[12] = (unsigned int)wb_r;
+	if (wb_r)
+		wb_dbg[11]++;
+	return wb_r;
+}
+static int wb_real_atomic_commit(struct drm_atomic_state *state)
+{
+'''
+    s = once(s, a, w, "drm_atomic_commit")
+    p.write_text(s, encoding="utf8")
+    print("patched", p)
+else:
+    print("drm_atomic already wrapped")
+
+
+# --------------------------------------------------------------------------
+# 4. drm_vblank.c : wrap several functions
+# --------------------------------------------------------------------------
+p = src / "drivers" / "gpu" / "drm" / "drm_vblank.c"
+s = p.read_text(encoding="utf8")
+if "wb_real_vblank_on" not in s:
+    s = once(s,
+        "\nvoid drm_crtc_vblank_off(struct drm_crtc *crtc)\n{\n",
+        r'''extern unsigned long long wb_dbg[64];
+static void wb_real_vblank_off(struct drm_crtc *crtc);
+void drm_crtc_vblank_off(struct drm_crtc *crtc)
+{
+	wb_dbg[29]++;
+	wb_dbg[38] = drm_crtc_index(crtc);
+	wb_real_vblank_off(crtc);
+}
+static void wb_real_vblank_off(struct drm_crtc *crtc)
+{
+''', "drm_crtc_vblank_off")
+    s = once(s,
+        "\nvoid drm_crtc_vblank_on(struct drm_crtc *crtc)\n{\n",
+        r'''static void wb_real_vblank_on(struct drm_crtc *crtc);
+void drm_crtc_vblank_on(struct drm_crtc *crtc)
+{
+	wb_dbg[28]++;
+	wb_dbg[36] = drm_crtc_index(crtc);
+	wb_real_vblank_on(crtc);
+}
+static void wb_real_vblank_on(struct drm_crtc *crtc)
+{
+''', "drm_crtc_vblank_on")
+    s = once(s,
+        "\nbool drm_handle_vblank(struct drm_device *dev, unsigned int pipe)\n{\n",
+        r'''static bool wb_real_handle_vblank(struct drm_device *dev, unsigned int pipe);
+bool drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
+{
+	bool wb_r;
+
+	wb_dbg[30]++;
+	wb_dbg[39] = pipe;
+	wb_r = wb_real_handle_vblank(dev, pipe);
+	if (wb_r)
+		wb_dbg[41]++;
+	return wb_r;
+}
+static bool wb_real_handle_vblank(struct drm_device *dev, unsigned int pipe)
+{
+''', "drm_handle_vblank")
+    s = once(s,
+        "\nstatic int drm_vblank_enable(struct drm_device *dev, unsigned int pipe)\n{\n",
+        r'''static int wb_real_vblank_enable(struct drm_device *dev, unsigned int pipe);
+static int drm_vblank_enable(struct drm_device *dev, unsigned int pipe)
+{
+	int wb_r;
+
+	wb_dbg[31]++;
+	wb_dbg[37] = pipe;
+	wb_r = wb_real_vblank_enable(dev, pipe);
+	wb_dbg[35] = (unsigned int)wb_r;
+	return wb_r;
+}
+static int wb_real_vblank_enable(struct drm_device *dev, unsigned int pipe)
+{
+''', "drm_vblank_enable")
+    s = once(s,
+        "\nvoid drm_vblank_disable_and_save(struct drm_device *dev, unsigned int pipe)\n{\n",
+        r'''static void wb_real_vblank_disable_and_save(struct drm_device *dev,
+					   unsigned int pipe);
+void drm_vblank_disable_and_save(struct drm_device *dev, unsigned int pipe)
+{
+	wb_dbg[32]++;
+	wb_real_vblank_disable_and_save(dev, pipe);
+}
+static void wb_real_vblank_disable_and_save(struct drm_device *dev,
+					   unsigned int pipe)
+{
+''', "drm_vblank_disable_and_save")
+    s = once(s,
+        "\nvoid drm_crtc_send_vblank_event(struct drm_crtc *crtc,\n\t\t\t\tstruct drm_pending_vblank_event *e)\n{\n",
+        r'''static void wb_real_send_vblank_event(struct drm_crtc *crtc,
+				struct drm_pending_vblank_event *e);
+void drm_crtc_send_vblank_event(struct drm_crtc *crtc,
+				struct drm_pending_vblank_event *e)
+{
+	wb_dbg[33]++;
+	wb_real_send_vblank_event(crtc, e);
+}
+static void wb_real_send_vblank_event(struct drm_crtc *crtc,
+				struct drm_pending_vblank_event *e)
+{
+''', "drm_crtc_send_vblank_event")
+    s = once(s,
+        "\nint drm_crtc_vblank_get(struct drm_crtc *crtc)\n{\n\treturn drm_vblank_get(crtc->dev, drm_crtc_index(crtc));\n}\n",
+        r'''static int wb_real_crtc_vblank_get(struct drm_crtc *crtc);
+int drm_crtc_vblank_get(struct drm_crtc *crtc)
+{
+	int wb_r;
+
+	wb_dbg[34]++;
+	wb_r = wb_real_crtc_vblank_get(crtc);
+	wb_dbg[40] = (unsigned int)wb_r;
+	return wb_r;
+}
+static int wb_real_crtc_vblank_get(struct drm_crtc *crtc)
+{
+	return drm_vblank_get(crtc->dev, drm_crtc_index(crtc));
+}
+''', "drm_crtc_vblank_get")
+    s = once(s,
+        "\nint drm_vblank_get(struct drm_device *dev, unsigned int pipe)\n{\n",
+        r'''static int wb_real_vblank_get(struct drm_device *dev, unsigned int pipe);
+int drm_vblank_get(struct drm_device *dev, unsigned int pipe)
+{
+	int wb_r;
+
+	wb_dbg[27]++;
+	wb_r = wb_real_vblank_get(dev, pipe);
+	wb_dbg[43] = (unsigned int)wb_r;
+	return wb_r;
+}
+static int wb_real_vblank_get(struct drm_device *dev, unsigned int pipe)
+{
+''', "drm_vblank_get")
+    p.write_text(s, encoding="utf8")
+    print("patched", p)
+else:
+    print("drm_vblank already wrapped")
+
+
+# --------------------------------------------------------------------------
+# 5. backlight.c : probes around register / set_brightness / bl_power_store
+# --------------------------------------------------------------------------
+p = src / "drivers" / "video" / "backlight" / "backlight.c"
+s = p.read_text(encoding="utf8")
+if "wb_real_bl_register" not in s:
+    a = "\nstruct backlight_device *backlight_device_register(const char *name,\n\tstruct device *parent, void *devdata, const struct backlight_ops *ops,\n\tconst struct backlight_properties *props)\n{\n"
+    w = r'''extern unsigned long long wb_dbg[64];
+extern char wb_bl_name[32];
+static struct backlight_device *wb_real_bl_register(const char *name,
+	struct device *parent, void *devdata, const struct backlight_ops *ops,
+	const struct backlight_properties *props);
+struct backlight_device *backlight_device_register(const char *name,
+	struct device *parent, void *devdata, const struct backlight_ops *ops,
+	const struct backlight_properties *props)
+{
+	struct backlight_device *wb_bd;
+	size_t wb_i;
+
+	wb_dbg[45]++;
+	if (name) {
+		for (wb_i = 0; wb_i < 31 && name[wb_i]; wb_i++)
+			wb_bl_name[wb_i] = name[wb_i];
+		wb_bl_name[wb_i] = 0;
+	}
+	if (props) {
+		wb_dbg[50] = props->max_brightness;
+		wb_dbg[54] = props->brightness;
+		wb_dbg[51] = props->power;
+		wb_dbg[52] = props->state;
+	}
+	wb_bd = wb_real_bl_register(name, parent, devdata, ops, props);
+	if (IS_ERR(wb_bd))
+		wb_dbg[48] = 0xdead0000ULL | (unsigned int)(long)PTR_ERR(wb_bd);
+	else
+		wb_dbg[48] = 1;
+	return wb_bd;
+}
+static struct backlight_device *wb_real_bl_register(const char *name,
+	struct device *parent, void *devdata, const struct backlight_ops *ops,
+	const struct backlight_properties *props)
+{
+'''
+    s = once(s, a, w, "backlight_device_register")
+    a2 = "\nint backlight_device_set_brightness(struct backlight_device *bd,\n\t\t\t\t    unsigned long brightness)\n{\n"
+    w2 = r'''static int wb_real_bl_set_brightness(struct backlight_device *bd,
+				    unsigned long brightness);
+int backlight_device_set_brightness(struct backlight_device *bd,
+				    unsigned long brightness)
+{
+	int wb_r;
+
+	wb_dbg[46]++;
+	wb_dbg[49] = brightness;
+	if (bd) {
+		wb_dbg[50] = bd->props.max_brightness;
+		wb_dbg[51] = bd->props.power;
+		wb_dbg[52] = bd->props.state;
+	}
+	wb_r = wb_real_bl_set_brightness(bd, brightness);
+	wb_dbg[53] = (unsigned int)wb_r;
+	return wb_r;
+}
+static int wb_real_bl_set_brightness(struct backlight_device *bd,
+				    unsigned long brightness)
+{
+'''
+    s = once(s, a2, w2, "backlight_device_set_brightness")
+    a3 = "unsigned long power, old_power;\n\n\trc = kstrtoul(buf, 0, &power);\n\tif (rc)\n\t\treturn rc;\n"
+    w3 = "unsigned long power, old_power;\n\n\trc = kstrtoul(buf, 0, &power);\n\tif (rc)\n\t\treturn rc;\n\twb_dbg[47]++;\n\twb_dbg[55] = power;\n"
+    s = once(s, a3, w3, "bl_power_store")
+    p.write_text(s, encoding="utf8")
+    print("patched", p)
+else:
+    print("backlight already wrapped")
+
+
+# --------------------------------------------------------------------------
+# 6. drm_property.c : legacy 3104-byte sixzone blob -> 4648-byte 6.6 layout
+# --------------------------------------------------------------------------
+p = src / "drivers" / "gpu" / "drm" / "drm_property.c"
+s = p.read_text(encoding="utf8")
+if "wb_sz_convert" not in s:
+    if "<linux/slab.h>" not in s:
+        s = s.replace("#include <linux/uaccess.h>\n", "#include <linux/uaccess.h>\n#include <linux/slab.h>\n", 1)
+    helper = r'''extern unsigned long long wb_dbg[64];
+
+/* Legacy (5.10 display HAL) sixzone blob: u32 flags, 256-point LUT */
+struct wb_sz_old {
+	__u32 flags;
+	__u32 threshold;
+	__u32 adjust_p0;
+	__u32 adjust_p1;
+	__u32 sat_hold;
+	__u32 val_hold;
+	struct {
+		__u32 p1;
+		__u32 p0;
+	} curve[256];
+	__u32 sat_adjust_p0;
+	__u32 sat_adjust_p1;
+	__u32 curve_p2[256];
+};
+
+/* 6.6 kernel / msm_drm layout (struct drm_msm_sixzone): u64 flags, 384-point LUT */
+struct wb_sz_new {
+	__u64 flags;
+	__u32 threshold;
+	__u32 adjust_p0;
+	__u32 adjust_p1;
+	__u32 sat_hold;
+	__u32 val_hold;
+	struct {
+		__u32 p1;
+		__u32 p0;
+	} curve[384];
+	__u32 sat_adjust_p0;
+	__u32 sat_adjust_p1;
+	__u32 curve_p2[384];
+};
+
+static void wb_sz_convert(const void *src, void *dst)
+{
+	const struct wb_sz_old *o = src;
+	struct wb_sz_new *n = dst;
+	int i;
+
+	_Static_assert(sizeof(struct wb_sz_old) == 3104, "old sixzone size");
+	_Static_assert(sizeof(struct wb_sz_new) == 4648, "new sixzone size");
+	memset(n, 0, sizeof(*n));
+	n->flags = o->flags;
+	n->threshold = o->threshold;
+	n->adjust_p0 = o->adjust_p0;
+	n->adjust_p1 = o->adjust_p1;
+	n->sat_hold = o->sat_hold;
+	n->val_hold = o->val_hold;
+	n->sat_adjust_p0 = o->sat_adjust_p0;
+	n->sat_adjust_p1 = o->sat_adjust_p1;
+	for (i = 0; i < 256; i++) {
+		n->curve[i] = o->curve[i];
+		n->curve_p2[i] = o->curve_p2[i];
+	}
+	for (i = 256; i < 384; i++) {
+		n->curve[i] = o->curve[255];
+		n->curve_p2[i] = o->curve_p2[255];
+	}
+}
+
+'''
+    a = "int drm_mode_createblob_ioctl(struct drm_device *dev,\n\t\t\t      void *data, struct drm_file *file_priv)\n{\n"
+    s = once(s, a, helper + a, "drm_mode_createblob_ioctl header")
+    old_body = "\tblob = drm_property_create_blob(dev, out_resp->length, NULL);\n\tif (IS_ERR(blob))\n\t\treturn PTR_ERR(blob);\n\n\tif (copy_from_user(blob->data,\n\t\t\t   u64_to_user_ptr(out_resp->data),\n\t\t\t   out_resp->length)) {\n\t\tret = -EFAULT;\n\t\tgoto out_blob;\n\t}\n"
+    new_body = r'''	if (out_resp->length == 3104) {
+		u8 *wb_tmp = kmalloc(3104, GFP_KERNEL);
+
+		if (!wb_tmp)
+			return -ENOMEM;
+		if (copy_from_user(wb_tmp, u64_to_user_ptr(out_resp->data), 3104)) {
+			kfree(wb_tmp);
+			return -EFAULT;
+		}
+		blob = drm_property_create_blob(dev, 4648, NULL);
+		if (IS_ERR(blob)) {
+			kfree(wb_tmp);
+			return PTR_ERR(blob);
+		}
+		wb_sz_convert(wb_tmp, blob->data);
+		kfree(wb_tmp);
+		wb_dbg[57]++;
+	} else {
+		blob = drm_property_create_blob(dev, out_resp->length, NULL);
+		if (IS_ERR(blob))
+			return PTR_ERR(blob);
+		if (copy_from_user(blob->data,
+				   u64_to_user_ptr(out_resp->data),
+				   out_resp->length)) {
+			ret = -EFAULT;
+			goto out_blob;
+		}
+	}
+'''
+    s = once(s, old_body, new_body, "createblob body")
+    p.write_text(s, encoding="utf8")
+    print("patched", p)
+else:
+    print("drm_property sixzone compat already present")
+
+print("ALL PATCHES APPLIED")
