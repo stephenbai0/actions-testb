@@ -1166,6 +1166,7 @@ if p.exists():
 
         shim = r'''
 /* ---- wb mi_display brightness_clone shim ---- */
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 static struct class *wb_mi_disp_class;
 static struct device *wb_mi_disp_dev;
 static int wb_mi_last_raw = -1;
