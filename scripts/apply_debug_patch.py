@@ -1148,4 +1148,156 @@ if p.exists():
 else:
     print("ftsHardware.h NOT FOUND at", p)
 
+# --------------------------------------------------------------------------
+# 12. fts.c : mi_display brightness_clone sysfs shim
+#     Xiaomi vendor HWC/displayfeature write backlight via
+#     /sys/class/mi_display/disp-DSI-0/brightness_clone (and read
+#     max_brightness_clone). Mainline msm_drm lacks mi_disp, so expose
+#     compatible nodes and forward to panel0-backlight.
+# --------------------------------------------------------------------------
+p = src / "drivers" / "input" / "touchscreen" / "fts_spi" / "fts.c"
+if p.exists():
+    s = p.read_text(encoding="utf8")
+    if "wb_mi_disp_init" not in s:
+        if "#include <linux/fs.h>" not in s:
+            anchor = "#include <linux/device.h>\n"
+            assert s.count(anchor) == 1, "device.h include anchor"
+            s = s.replace(anchor, anchor + "#include <linux/fs.h>\n", 1)
+
+        shim = r'''
+/* ---- wb mi_display brightness_clone shim ---- */
+static struct class *wb_mi_disp_class;
+static struct device *wb_mi_disp_dev;
+static int wb_mi_last_raw = -1;
+
+static ssize_t brightness_clone_show(struct device *d,
+				     struct device_attribute *a, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", wb_mi_last_raw < 0 ? 0 : wb_mi_last_raw);
+}
+
+static ssize_t brightness_clone_store(struct device *d,
+				      struct device_attribute *a,
+				      const char *buf, size_t count)
+{
+	int v, bl, len;
+	char tmp[24];
+	struct file *f;
+	loff_t pos = 0;
+
+	if (kstrtoint(buf, 10, &v))
+		return -EINVAL;
+	if (v < 0)
+		v = 0;
+	if (v > 16383)
+		v = 16383;
+	wb_mi_last_raw = v;
+	bl = (v * 2047 + 8191) / 16383;
+	len = scnprintf(tmp, sizeof(tmp), "%d\n", bl);
+	f = filp_open("/sys/class/backlight/panel0-backlight/brightness",
+		      O_WRONLY, 0);
+	if (!IS_ERR(f)) {
+		kernel_write(f, tmp, len, &pos);
+		filp_close(f, NULL);
+	}
+	return count;
+}
+
+static ssize_t max_brightness_clone_show(struct device *d,
+					 struct device_attribute *a, char *buf)
+{
+	return sysfs_emit(buf, "16383\n");
+}
+
+static ssize_t normal_max_brightness_clone_show(struct device *d,
+						struct device_attribute *a,
+						char *buf)
+{
+	return sysfs_emit(buf, "8191\n");
+}
+
+static DEVICE_ATTR_RW(brightness_clone);
+static DEVICE_ATTR_RO(max_brightness_clone);
+static DEVICE_ATTR_RO(normal_max_brightness_clone);
+
+static void wb_mi_disp_init(void)
+{
+	if (wb_mi_disp_class)
+		return;
+	wb_mi_disp_class = class_create("mi_display");
+	if (IS_ERR(wb_mi_disp_class)) {
+		wb_mi_disp_class = NULL;
+		return;
+	}
+	wb_mi_disp_dev = device_create(wb_mi_disp_class, NULL, 0, NULL,
+				       "disp-DSI-0");
+	if (IS_ERR(wb_mi_disp_dev)) {
+		wb_mi_disp_dev = NULL;
+		return;
+	}
+	device_create_file(wb_mi_disp_dev, &dev_attr_brightness_clone);
+	device_create_file(wb_mi_disp_dev, &dev_attr_max_brightness_clone);
+	device_create_file(wb_mi_disp_dev, &dev_attr_normal_max_brightness_clone);
+}
+
+static void wb_mi_disp_exit(void)
+{
+	if (wb_mi_disp_dev) {
+		device_remove_file(wb_mi_disp_dev, &dev_attr_brightness_clone);
+		device_remove_file(wb_mi_disp_dev, &dev_attr_max_brightness_clone);
+		device_remove_file(wb_mi_disp_dev,
+				   &dev_attr_normal_max_brightness_clone);
+		device_unregister(wb_mi_disp_dev);
+		wb_mi_disp_dev = NULL;
+	}
+	if (wb_mi_disp_class) {
+		class_destroy(wb_mi_disp_class);
+		wb_mi_disp_class = NULL;
+	}
+}
+
+'''
+        anchor = "static int __init fts_driver_init(void)\n"
+        assert s.count(anchor) == 1, "fts_driver_init anchor"
+        s = s.replace(anchor, shim + anchor, 1)
+
+        old_init = ("static int __init fts_driver_init(void)\n{\n"
+                    "#ifdef I2C_INTERFACE\n"
+                    "\treturn i2c_add_driver(&fts_i2c_driver);\n"
+                    "#else\n"
+                    "\treturn spi_register_driver(&fts_spi_driver);\n"
+                    "#endif\n}")
+        new_init = ("static int __init fts_driver_init(void)\n{\n"
+                    "\twb_mi_disp_init();\n"
+                    "#ifdef I2C_INTERFACE\n"
+                    "\treturn i2c_add_driver(&fts_i2c_driver);\n"
+                    "#else\n"
+                    "\treturn spi_register_driver(&fts_spi_driver);\n"
+                    "#endif\n}")
+        assert s.count(old_init) == 1, "fts_driver_init body anchor"
+        s = s.replace(old_init, new_init, 1)
+
+        old_exit = ("static void __exit fts_driver_exit(void)\n{\n"
+                    "#ifdef I2C_INTERFACE\n"
+                    "\ti2c_del_driver(&fts_i2c_driver);\n"
+                    "#else\n"
+                    "\tspi_unregister_driver(&fts_spi_driver);\n"
+                    "#endif\n}")
+        new_exit = ("static void __exit fts_driver_exit(void)\n{\n"
+                    "\twb_mi_disp_exit();\n"
+                    "#ifdef I2C_INTERFACE\n"
+                    "\ti2c_del_driver(&fts_i2c_driver);\n"
+                    "#else\n"
+                    "\tspi_unregister_driver(&fts_spi_driver);\n"
+                    "#endif\n}")
+        assert s.count(old_exit) == 1, "fts_driver_exit body anchor"
+        s = s.replace(old_exit, new_exit, 1)
+
+        p.write_text(s, encoding="utf8")
+        print("patched", p, "(mi_display brightness_clone shim)")
+    else:
+        print("fts.c already has mi_display shim")
+else:
+    print("fts.c NOT FOUND for mi_display shim")
+
 print("ALL PATCHES APPLIED")
