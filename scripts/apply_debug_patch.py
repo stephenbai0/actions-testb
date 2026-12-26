@@ -946,6 +946,8 @@ if p.exists():
             "module_param_named(fifomode, wb_fts_fifomode, int, 0644);\n"
             "static int wb_fts_errreset;\n"
             "module_param_named(errreset, wb_fts_errreset, int, 0644);\n"
+            "static int wb_fts_thpoff = 1;\n"
+            "module_param_named(thpoff, wb_fts_thpoff, int, 0644);\n"
             "\n")
         s = s.replace(anchor, params + anchor, 1)
 
@@ -980,6 +982,20 @@ if p.exists():
                "\t\t\t\ttag, __func__, res);\n"
                "\t\t}\n#else")
         assert s.count(old) == 1, "mode_handler gesture anchor"
+        s = s.replace(old, new, 1)
+
+        # (2b) fts_mode_handler (screen on): force THP OFF (0xC0 0x21 0x01)
+        # after Sense ON. Without it the chip stays in THP mode, sets IER=0x42
+        # and holds INT low -> interrupt storm / no touch events.
+        old = ("\t\tMODE_ACTIVE(info->mode, settings[0]);\n#endif\n"
+               "\t\tsetSystemResetedUp(0);\n\t\tbreak;")
+        new = ("\t\tMODE_ACTIVE(info->mode, settings[0]);\n#endif\n"
+               "\t\tif (wb_fts_thpoff) {\n"
+               "\t\t\tu8 thp_off[3] = { 0xC0, 0x21, 0x01 };\n"
+               "\t\t\tres |= fts_write_dma_safe(thp_off, ARRAY_SIZE(thp_off));\n"
+               "\t\t}\n"
+               "\t\tsetSystemResetedUp(0);\n\t\tbreak;")
+        assert s.count(old) == 1, "mode_handler thpoff anchor"
         s = s.replace(old, new, 1)
 
         # (3) fts_init_sensing: optionally skip FOD sense-off/on toggle
