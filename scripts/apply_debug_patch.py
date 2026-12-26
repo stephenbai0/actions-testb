@@ -1167,28 +1167,12 @@ if p.exists():
         shim = r'''
 /* ---- wb mi_display brightness_clone shim ---- */
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
-#include <linux/security.h>
-#include <linux/uidgid.h>
+#include <linux/platform_device.h>
 static struct class *wb_mi_disp_class;
 static struct device *wb_mi_disp_dev;
+static struct delayed_work wb_mi_disp_work;
+static int wb_mi_disp_tries;
 static int wb_mi_last_raw = -1;
-
-/* Vendor HAL (hal_graphics_composer_default) may only write
- * u:object_r:vendor_sysfs_graphics:s0 sysfs files.  The dynamically created
- * mi_display class has no genfscon rule, so label its attributes explicitly.
- */
-static void wb_mi_label(const char *path)
-{
-	struct file *f = filp_open(path, O_RDONLY, 0);
-	static const char ctx[] = "u:object_r:vendor_sysfs_graphics:s0";
-	if (!IS_ERR(f)) {
-		struct inode *in = file_inode(f);
-		security_inode_notifysecctx(in, (void *)ctx, sizeof(ctx) - 1);
-		in->i_uid = make_kuid(&init_user_ns, 1000);
-		in->i_gid = make_kgid(&init_user_ns, 1000);
-		filp_close(f, NULL);
-	}
-}
 
 static ssize_t brightness_clone_show(struct device *d,
 				     struct device_attribute *a, char *buf)
@@ -1240,31 +1224,58 @@ static DEVICE_ATTR_RW(brightness_clone);
 static DEVICE_ATTR_RO(max_brightness_clone);
 static DEVICE_ATTR_RO(normal_max_brightness_clone);
 
-static void wb_mi_disp_init(void)
+static int wb_mi_match_name(struct device *dev, const void *data)
 {
-	if (wb_mi_disp_class)
+	return !strcmp(dev_name(dev), (const char *)data);
+}
+
+/* Place the device under /sys/devices/platform/soc/ae00000.qcom,mdss_mdp/
+ * backlight/panel0-backlight so vendor_file_contexts already assigns
+ * u:object_r:vendor_sysfs_graphics:s0 to its attributes (required by
+ * hal_graphics_composer_default).  msm_drm probes after this module.
+ */
+static void wb_mi_disp_work_fn(struct work_struct *work)
+{
+	struct device *mdss, *bl;
+
+	if (wb_mi_disp_dev)
 		return;
-	wb_mi_disp_class = class_create("mi_display");
-	if (IS_ERR(wb_mi_disp_class)) {
-		wb_mi_disp_class = NULL;
-		return;
+	if (!wb_mi_disp_class) {
+		wb_mi_disp_class = class_create("mi_display");
+		if (IS_ERR(wb_mi_disp_class)) {
+			wb_mi_disp_class = NULL;
+			return;
+		}
 	}
-	wb_mi_disp_dev = device_create(wb_mi_disp_class, NULL, 0, NULL,
+	mdss = bus_find_device(&platform_bus_type, NULL,
+			       "ae00000.qcom,mdss_mdp", wb_mi_match_name);
+	if (!mdss)
+		goto retry;
+	bl = device_find_child(mdss, "panel0-backlight", wb_mi_match_name);
+	put_device(mdss);
+	if (!bl)
+		goto retry;
+	wb_mi_disp_dev = device_create(wb_mi_disp_class, bl, 0, NULL,
 				       "disp-DSI-0");
+	put_device(bl);
 	if (IS_ERR(wb_mi_disp_dev)) {
 		wb_mi_disp_dev = NULL;
-		return;
+		goto retry;
 	}
 	device_create_file(wb_mi_disp_dev, &dev_attr_brightness_clone);
 	device_create_file(wb_mi_disp_dev, &dev_attr_max_brightness_clone);
-	device_create_file(wb_mi_disp_dev, &dev_attr_normal_max_brightness_clone);
-	wb_mi_label("/sys/class/mi_display/disp-DSI-0/brightness_clone");
-	wb_mi_label("/sys/class/mi_display/disp-DSI-0/max_brightness_clone");
-	wb_mi_label("/sys/class/mi_display/disp-DSI-0/normal_max_brightness_clone");
+	device_create_file(wb_mi_disp_dev,
+			   &dev_attr_normal_max_brightness_clone);
+	pr_info("wb_mi_disp: created mi_display brightness_clone under mdss backlight\n");
+	return;
+retry:
+	if (++wb_mi_disp_tries < 60)
+		schedule_delayed_work(&wb_mi_disp_work, msecs_to_jiffies(500));
 }
 
 static void wb_mi_disp_exit(void)
 {
+	cancel_delayed_work_sync(&wb_mi_disp_work);
 	if (wb_mi_disp_dev) {
 		device_remove_file(wb_mi_disp_dev, &dev_attr_brightness_clone);
 		device_remove_file(wb_mi_disp_dev, &dev_attr_max_brightness_clone);
@@ -1278,7 +1289,6 @@ static void wb_mi_disp_exit(void)
 		wb_mi_disp_class = NULL;
 	}
 }
-
 '''
         anchor = "static int __init fts_driver_init(void)\n"
         assert s.count(anchor) == 1, "fts_driver_init anchor"
