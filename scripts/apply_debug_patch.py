@@ -1224,9 +1224,13 @@ static DEVICE_ATTR_RW(brightness_clone);
 static DEVICE_ATTR_RO(max_brightness_clone);
 static DEVICE_ATTR_RO(normal_max_brightness_clone);
 
-static int wb_mi_match_name(struct device *dev, void *data)
+static int wb_mi_match_name_const(struct device *dev, const void *data)
 {
 	return !strcmp(dev_name(dev), (const char *)data);
+}
+static int wb_mi_match_name(struct device *dev, void *data)
+{
+	return wb_mi_match_name_const(dev, data);
 }
 
 /* Place the device under /sys/devices/platform/soc/ae00000.qcom,mdss_mdp/
@@ -1248,7 +1252,7 @@ static void wb_mi_disp_work_fn(struct work_struct *work)
 		}
 	}
 	mdss = bus_find_device(&platform_bus_type, NULL,
-			       "ae00000.qcom,mdss_mdp", wb_mi_match_name);
+			       "ae00000.qcom,mdss_mdp", wb_mi_match_name_const);
 	if (!mdss)
 		goto retry;
 	bl = device_find_child(mdss, "panel0-backlight", wb_mi_match_name);
