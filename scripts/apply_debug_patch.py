@@ -942,6 +942,10 @@ if p.exists():
             "module_param_named(nocharge, wb_fts_nocharge, int, 0644);\n"
             "static int wb_fts_edge;\n"
             "module_param_named(edge, wb_fts_edge, int, 0644);\n"
+            "static int wb_fts_fifomode;\n"
+            "module_param_named(fifomode, wb_fts_fifomode, int, 0644);\n"
+            "static int wb_fts_errreset;\n"
+            "module_param_named(errreset, wb_fts_errreset, int, 0644);\n"
             "\n")
         s = s.replace(anchor, params + anchor, 1)
 
@@ -1031,6 +1035,78 @@ if p.exists():
                "\t\t\t\t info->board->irq_flags, FTS_TS_DRV_NAME,\n"
                "\t\t\t\t info)) {")
         assert s.count(old) == 1, "irq install anchor"
+        s = s.replace(old, new, 1)
+
+        # (7) fts_event_handler: optional 5.10-style one-event-at-a-time FIFO drain
+        old = ("#ifdef CONFIG_FTS_BOOST\n\tlpm_disable_for_dev(true, EVENT_INPUT);\n#endif\n"
+               "\tinfo->temp_touch_id = 0;")
+        new = ("\tif (wb_fts_fifomode) {\n"
+               "\t\tfor (count = 0; count < FIFO_DEPTH; count++) {\n"
+               "\t\t\tmemset(data, 0, FIFO_EVENT_SIZE);\n"
+               "\t\t\terror = fts_writeReadU8UX(regAdd, 0, 0, data, FIFO_EVENT_SIZE, DUMMY_FIFO);\n"
+               "\t\t\tif (error != OK || data[0] == EVT_ID_NOEVENT)\n"
+               "\t\t\t\tbreak;\n"
+               "\t\t\teventId = data[0] >> 4;\n"
+               "\t\t\tif (eventId < NUM_EVT_ID) {\n"
+               "\t\t\t\tevent_handler = info->event_dispatch_table[eventId];\n"
+               "\t\t\t\tevent_handler(info, data);\n"
+               "\t\t\t}\n"
+               "\t\t}\n"
+               "\t\tinput_sync(info->input_dev);\n"
+               "\t\tpm_relax(info->dev);\n"
+               "\t\treturn IRQ_HANDLED;\n"
+               "\t}\n"
+               "#ifdef CONFIG_FTS_BOOST\n\tlpm_disable_for_dev(true, EVENT_INPUT);\n#endif\n"
+               "\tinfo->temp_touch_id = 0;")
+        assert s.count(old) == 1, "event_handler fifomode anchor"
+        s = s.replace(old, new, 1)
+
+        # (8) fts_error_event_handler: optional dump+reset on any error event
+        old = ("\tswitch (event[1]) {\n\tcase EVT_TYPE_ERROR_ESD: {")
+        new = ("\tif (wb_fts_errreset) {\n"
+               "\t\tlogError(1, \"%s %s: wb errreset type=%02x\\n\", tag, __func__, event[1]);\n"
+               "\t\tdumpErrorInfo(NULL, 0);\n"
+               "\t\trelease_all_touches(info);\n"
+               "\t\tfts_system_reset();\n"
+               "\t\tfts_mode_handler(info, 0);\n"
+               "\t\tfts_enableInterrupt();\n"
+               "\t\treturn;\n"
+               "\t}\n"
+               "\tswitch (event[1]) {\n\tcase EVT_TYPE_ERROR_ESD: {")
+        assert s.count(old) == 1, "error_event_handler anchor"
+        s = s.replace(old, new, 1)
+
+        # (9) tp_debug: add debug commands fifo / hwreg / status
+        old = ("\telse if (!strncmp(cmd, \"tp-suspend-off\", 14))\n"
+               "\t\ttpdbg_suspend(info, false);\nout:")
+        new = ("\telse if (!strncmp(cmd, \"tp-suspend-off\", 14))\n"
+               "\t\ttpdbg_suspend(info, false);\n"
+               "\telse if (!strncmp(cmd, \"fifo\", 4)) {\n"
+               "\t\tu8 raw[24];\n"
+               "\t\tint k, r;\n"
+               "\t\tmemset(raw, 0, sizeof(raw));\n"
+               "\t\tr = fts_writeReadU8UX(FIFO_CMD_READALL, 0, 0, raw, 24, 0);\n"
+               "\t\tlogError(1, \"%s wb fifo nodummy ret=%d\\n\", tag, r);\n"
+               "\t\tfor (k = 0; k < 24; k++)\n"
+               "\t\t\tlogError(1, \"%s wb fn[%d]=%02x\\n\", tag, k, raw[k]);\n"
+               "\t\tmemset(raw, 0, sizeof(raw));\n"
+               "\t\tr = fts_writeReadU8UX(FIFO_CMD_READALL, 0, 0, raw, 24, DUMMY_FIFO);\n"
+               "\t\tlogError(1, \"%s wb fifo dummy ret=%d\\n\", tag, r);\n"
+               "\t\tfor (k = 0; k < 24; k++)\n"
+               "\t\t\tlogError(1, \"%s wb fd[%d]=%02x\\n\", tag, k, raw[k]);\n"
+               "\t} else if (!strncmp(cmd, \"hwreg\", 5)) {\n"
+               "\t\tu64 addrs[8] = { ADDR_IER, ADDR_ICR, ADDR_GPIO_INPUT, ADDR_GPIO_DIRECTION, ADDR_GPIO_PULLUP, ADDR_GPIO_CONFIG_REG0, ADDR_GPIO_CONFIG_REG2, ADDR_CRC };\n"
+               "\t\tu8 val[2];\n"
+               "\t\tint k, r;\n"
+               "\t\tfor (k = 0; k < 8; k++) {\n"
+               "\t\t\tmemset(val, 0, sizeof(val));\n"
+               "\t\t\tr = fts_writeReadU8UX(FTS_CMD_HW_REG_R, ADDR_SIZE_HW_REG, addrs[k], val, 1, DUMMY_HW_REG);\n"
+               "\t\t\tlogError(1, \"%s wb hwreg %llx ret=%d val=%02x\\n\", tag, (unsigned long long)addrs[k], r, val[0]);\n"
+               "\t\t}\n"
+               "\t} else if (!strncmp(cmd, \"status\", 6)) {\n"
+               "\t\tlogError(1, \"%s wb status sensor_sleep=%d resume_bit=%d pm_suspend=%d irq=%d\\n\", tag, info->sensor_sleep, info->resume_bit, info->tp_pm_suspend, info->client->irq);\n"
+               "\t}\nout:")
+        assert s.count(old) == 1, "tpdbg anchor"
         s = s.replace(old, new, 1)
 
         p.write_text(s, encoding="utf8")
