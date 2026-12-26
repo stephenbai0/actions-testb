@@ -1158,7 +1158,7 @@ else:
 p = src / "drivers" / "input" / "touchscreen" / "fts_spi" / "fts.c"
 if p.exists():
     s = p.read_text(encoding="utf8")
-    if "wb_mi_disp_init" not in s:
+    if "wb_mi_disp_work_fn" not in s:
         if "#include <linux/fs.h>" not in s:
             anchor = "#include <linux/device.h>\n"
             assert s.count(anchor) == 1, "device.h include anchor"
@@ -1224,7 +1224,7 @@ static DEVICE_ATTR_RW(brightness_clone);
 static DEVICE_ATTR_RO(max_brightness_clone);
 static DEVICE_ATTR_RO(normal_max_brightness_clone);
 
-static int wb_mi_match_name(struct device *dev, const void *data)
+static int wb_mi_match_name(struct device *dev, void *data)
 {
 	return !strcmp(dev_name(dev), (const char *)data);
 }
@@ -1301,7 +1301,8 @@ static void wb_mi_disp_exit(void)
                     "\treturn spi_register_driver(&fts_spi_driver);\n"
                     "#endif\n}")
         new_init = ("static int __init fts_driver_init(void)\n{\n"
-                    "\twb_mi_disp_init();\n"
+                    "\tINIT_DELAYED_WORK(&wb_mi_disp_work, wb_mi_disp_work_fn);\n"
+                    "\tschedule_delayed_work(&wb_mi_disp_work, msecs_to_jiffies(2000));\n"
                     "#ifdef I2C_INTERFACE\n"
                     "\treturn i2c_add_driver(&fts_i2c_driver);\n"
                     "#else\n"
