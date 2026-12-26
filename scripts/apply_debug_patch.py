@@ -672,13 +672,23 @@ else:
 
 # --------------------------------------------------------------------------
 # 7. printk.c extras : wb_dbg2, GPIO sampling, input/SPI counters heartbeat
+#    Runtime-gated via cmdline "wbdiag=<mask>" (bit0 gpio, bit1 spi,
+#    bit2 input, bit3 proc/rebind); default 15 = all on.
 # --------------------------------------------------------------------------
 p = src / "kernel" / "printk" / "printk.c"
 s = p.read_text(encoding="utf8")
-if "wb_dbg2[32]" not in s:
+if "wb_diag_mask" not in s:
     s = once(s, "unsigned long long wb_dbg[64];\n",
-             "unsigned long long wb_dbg[64];\nunsigned long long wb_dbg2[32];\nstatic int wb_touch_state;\n",
-             "wb_dbg2 decl")
+             "unsigned long long wb_dbg[64];\nunsigned long long wb_dbg2[32];\n"
+             "int wb_diag_mask = 15;\nstatic int wb_touch_state;\n"
+             "static int __init wbdiag_setup(char *str)\n{\n"
+             "\tint v = 0;\n\n"
+             "\tif (!str)\n\t\treturn 0;\n"
+             "\twhile (*str >= '0' && *str <= '9') {\n"
+             "\t\tv = v * 10 + (*str - '0');\n\t\tstr++;\n\t}\n"
+             "\twb_diag_mask = v;\n\treturn 1;\n}\n"
+             'early_param("wbdiag", wbdiag_setup);\n',
+             "wb_diag_mask decl")
 if "#include <linux/gpio.h>\n" not in s:
     marker = "/* ---- begin kmsgdump debug proc entry ---- */\n"
     s = once(s, marker,
@@ -689,13 +699,12 @@ if "wb4 inall=" not in s:
     old_hb = "\t\twb_dbg[55], wb_dbg[57], wb_bl_name);\n}\n"
     new_hb = (
         "\t\twb_dbg[55], wb_dbg[57], wb_bl_name);\n"
-        "\tif (gpio_is_valid(533))\n"
-        "\t\twb_dbg[60] = (int)gpio_get_value(533);\n"
-        "\tif (gpio_is_valid(532))\n"
-        "\t\twb_dbg[61] = (int)gpio_get_value(532);\n"
-        "\t{\n"
-        "\t\tint wb_i, wb_hi = 0, wb_n = 200;\n"
-        "\n"
+        "\tif (wb_diag_mask & 1) {\n"
+        "\t\tint wb_i, wb_hi = 0, wb_n = 200;\n\n"
+        "\t\tif (gpio_is_valid(533))\n"
+        "\t\t\twb_dbg[60] = (int)gpio_get_value(533);\n"
+        "\t\tif (gpio_is_valid(532))\n"
+        "\t\t\twb_dbg[61] = (int)gpio_get_value(532);\n"
         "\t\tfor (wb_i = 0; wb_i < wb_n; wb_i++) {\n"
         "\t\t\tif (gpio_is_valid(533) && gpio_get_value(533))\n"
         "\t\t\t\twb_hi++;\n"
@@ -746,10 +755,10 @@ static ssize_t wbtouch_read(struct file *file, char __user *buf, size_t count, l
 {
 	char b[160];
 	int n = snprintf(b, sizeof(b),
-			 "state=%d int=%d rst=%d hi=%llu/%llu spi=%llu spifts=%llu err=%llu f87=%llu f87nz=%llu f87last=%016llx\n",
+			 "state=%d int=%d rst=%d hi=%llu/%llu spi=%llu spifts=%llu err=%llu f87=%llu f87nz=%llu f87last=%016llx mask=%d\n",
 			 wb_touch_state, (int)wb_dbg[60], (int)wb_dbg[61],
 			 wb_dbg2[10], wb_dbg2[11], wb_dbg2[0], wb_dbg2[1],
-			 wb_dbg2[2], wb_dbg2[4], wb_dbg2[5], wb_dbg2[6]);
+			 wb_dbg2[2], wb_dbg2[4], wb_dbg2[5], wb_dbg2[6], wb_diag_mask);
 
 	return simple_read_from_buffer(buf, count, ppos, b, n);
 }
@@ -777,7 +786,8 @@ static const struct proc_ops wbtouch_proc_ops = {
 
 static int __init wbtouch_proc_init(void)
 {
-	proc_create("wbtouch", 0666, NULL, &wbtouch_proc_ops);
+	if (wb_diag_mask & 8)
+		proc_create("wbtouch", 0666, NULL, &wbtouch_proc_ops);
 	return 0;
 }
 late_initcall(wbtouch_proc_init);
@@ -794,12 +804,15 @@ s = p.read_text(encoding="utf8")
 if "wb_spi_trace" not in s:
     helper = r'''extern unsigned long long wb_dbg[64];
 extern unsigned long long wb_dbg2[32];
+extern int wb_diag_mask;
 static void wb_spi_trace(struct spi_device *spi, struct spi_message *msg, int ret)
 {
 	struct spi_transfer *xfer, *t1 = NULL, *t2 = NULL;
 	int n = 0;
 	const u8 *p;
 
+	if (!(wb_diag_mask & 2))
+		return;
 	if (!msg)
 		return;
 	wb_dbg2[0]++;
@@ -859,6 +872,7 @@ static void wb_spi_trace(struct spi_device *spi, struct spi_message *msg, int re
              "#include <linux/of.h>\n" + helper +
              "int spi_sync(struct spi_device *spi, struct spi_message *message)\n{",
              "spi_sync header")
+    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\nextern unsigned long long wb_dbg2[32];\nextern int wb_diag_mask;\n")
     p.write_text(s, encoding="utf8")
     print("patched", p)
 else:
@@ -880,10 +894,12 @@ if "wb_is_fts" not in s:
          "\tint disposition;\n"
          "\tbool wb_is_fts = false;\n\n"
          "\tlockdep_assert_held(&dev->event_lock);\n"
-         "\twb_dbg[59]++;\n"
-         "\tif (dev->name && strcmp(dev->name, \"fts\") == 0) {\n"
-         "\t\twb_is_fts = true;\n"
-         "\t\twb_dbg[58]++;\n"
+         "\tif (wb_diag_mask & 4) {\n"
+         "\t\twb_dbg[59]++;\n"
+         "\t\tif (dev->name && strcmp(dev->name, \"fts\") == 0) {\n"
+         "\t\t\twb_is_fts = true;\n"
+         "\t\t\twb_dbg[58]++;\n"
+         "\t\t}\n"
          "\t}\n\n"
          "\tdisposition = input_get_disposition(dev, type, code, &value);\n"
          "\tif (wb_is_fts && disposition != INPUT_IGNORE_EVENT)\n"
@@ -892,7 +908,7 @@ if "wb_is_fts" not in s:
     if "#include <linux/string.h>\n" not in s:
         s = once(s, "#include <linux/module.h>\n",
                  "#include <linux/module.h>\n#include <linux/string.h>\n", "input string.h")
-    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\nextern unsigned long long wb_dbg2[32];\n")
+    s = add_extern_top(s, "extern unsigned long long wb_dbg[64];\nextern unsigned long long wb_dbg2[32];\nextern int wb_diag_mask;\n")
     p.write_text(s, encoding="utf8")
     print("patched", p)
 else:
