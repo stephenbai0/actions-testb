@@ -914,4 +914,130 @@ if "wb_is_fts" not in s:
 else:
     print("input.c already patched")
 
+# --------------------------------------------------------------------------
+# 10. drivers/input/touchscreen/fts_spi/fts.c : runtime toggle module params
+#     (default 0 = original behavior; flip at runtime via
+#      /sys/module/fts_touch_spi/parameters/<name>)
+# --------------------------------------------------------------------------
+p = src / "drivers" / "input" / "touchscreen" / "fts_spi" / "fts.c"
+if p.exists():
+    s = p.read_text(encoding="utf8")
+    if "wb_fts_nogesture" not in s:
+        if "#include <linux/moduleparam.h>\n" not in s:
+            s = s.replace("#include <linux/module.h>\n",
+                          "#include <linux/module.h>\n#include <linux/moduleparam.h>\n", 1)
+        anchor = "#ifdef CONFIG_TOUCHSCREEN_ST_FTS_V521_SPI_SECONDARY\nchar tag[12]"
+        assert s.count(anchor) == 1, "fts tag anchor not unique/found"
+        params = (
+            "/* wb debug toggles (module params) */\n"
+            "static int wb_fts_nogesture;\n"
+            "module_param_named(nogesture, wb_fts_nogesture, int, 0644);\n"
+            "static int wb_fts_spi4init;\n"
+            "module_param_named(spi4init, wb_fts_spi4init, int, 0644);\n"
+            "static int wb_fts_nofodtog;\n"
+            "module_param_named(nofodtog, wb_fts_nofodtog, int, 0644);\n"
+            "static int wb_fts_pwcyc;\n"
+            "module_param_named(pwcyc, wb_fts_pwcyc, int, 0644);\n"
+            "static int wb_fts_nocharge;\n"
+            "module_param_named(nocharge, wb_fts_nocharge, int, 0644);\n"
+            "static int wb_fts_edge;\n"
+            "module_param_named(edge, wb_fts_edge, int, 0644);\n"
+            "\n")
+        s = s.replace(anchor, params + anchor, 1)
+
+        # (1) fts_init: optionally SPI4 HW-reg config before system reset
+        old = ("static int fts_init(struct fts_ts_info *info)\n{\n\tint error, retry;\n"
+               "\tu8 readData[2];\n\n\terror = fts_system_reset();")
+        new = ("static int fts_init(struct fts_ts_info *info)\n{\n\tint error, retry;\n"
+               "\tu8 readData[2];\n\n"
+               "\tif (wb_fts_spi4init) {\n"
+               "\t\tlogError(1, \"%s %s: wb spi4 mode set before reset\\n\", tag, __func__);\n"
+               "\t\tfts_spi4_mode_set(info);\n"
+               "\t\tmsleep(1);\n"
+               "\t}\n"
+               "\terror = fts_system_reset();")
+        assert s.count(old) == 1, "fts_init anchor"
+        s = s.replace(old, new, 1)
+
+        # (2) fts_mode_handler (screen on): optionally skip gesture feature cmd
+        old = ("\t\tinfo->sensor_scan = true;\n"
+               "\t\tres = fts_write_dma_safe(gesture_cmd, ARRAY_SIZE(gesture_cmd));\n"
+               "\t\tif (res < OK)\n\t\t\tlogError(\n\t\t\t\t1,\n"
+               "\t\t\t\t\"%s %s: enter gesture and longpress failed! ERROR %08X recovery in senseOff...\\n\",\n"
+               "\t\t\t\ttag, __func__, res);\n#else")
+        new = ("\t\tinfo->sensor_scan = true;\n"
+               "\t\tif (wb_fts_nogesture) {\n"
+               "\t\t\tlogError(1, \"%s %s: wb skip gesture cmd\\n\", tag, __func__);\n"
+               "\t\t\tres = OK;\n"
+               "\t\t} else {\n"
+               "\t\tres = fts_write_dma_safe(gesture_cmd, ARRAY_SIZE(gesture_cmd));\n"
+               "\t\tif (res < OK)\n\t\t\tlogError(\n\t\t\t\t1,\n"
+               "\t\t\t\t\"%s %s: enter gesture and longpress failed! ERROR %08X recovery in senseOff...\\n\",\n"
+               "\t\t\t\ttag, __func__, res);\n"
+               "\t\t}\n#else")
+        assert s.count(old) == 1, "mode_handler gesture anchor"
+        s = s.replace(old, new, 1)
+
+        # (3) fts_init_sensing: optionally skip FOD sense-off/on toggle
+        old = ("#ifdef FTS_FOD_AREA_REPORT\n"
+               "\terror |= setScanMode(SCAN_MODE_ACTIVE, 0x00);\n"
+               "\tmdelay(WAIT_AFTER_SENSEOFF);\n"
+               "\terror |= setScanMode(SCAN_MODE_ACTIVE, 0x01);\n"
+               "#endif\n\tif (error < OK) {")
+        new = ("#ifdef FTS_FOD_AREA_REPORT\n"
+               "\tif (!wb_fts_nofodtog) {\n"
+               "\terror |= setScanMode(SCAN_MODE_ACTIVE, 0x00);\n"
+               "\tmdelay(WAIT_AFTER_SENSEOFF);\n"
+               "\terror |= setScanMode(SCAN_MODE_ACTIVE, 0x01);\n"
+               "\t}\n"
+               "#endif\n\tif (error < OK) {")
+        assert s.count(old) == 1, "init_sensing fod anchor"
+        s = s.replace(old, new, 1)
+
+        # (4) fts_resume_work: optional regulator power cycle before reset
+        old = ("\tinfo->resume_bit = 1;\n\n\tfts_disableInterrupt();\n"
+               "#ifdef CONFIG_SECURE_TOUCH\n\tfts_secure_stop(info, true);\n#endif\n\n"
+               "#ifdef FTS_FOD_AREA_REPORT\n\tif (!info->fod_pressed) {")
+        new = ("\tinfo->resume_bit = 1;\n\n\tfts_disableInterrupt();\n"
+               "#ifdef CONFIG_SECURE_TOUCH\n\tfts_secure_stop(info, true);\n#endif\n\n"
+               "\tif (wb_fts_pwcyc) {\n"
+               "\t\tlogError(1, \"%s %s: wb power cycle\\n\", tag, __func__);\n"
+               "\t\tfts_enable_reg(info, false);\n"
+               "\t\tmdelay(10);\n"
+               "\t\tfts_enable_reg(info, true);\n"
+               "\t\tmdelay(3);\n"
+               "\t}\n\n"
+               "#ifdef FTS_FOD_AREA_REPORT\n\tif (!info->fod_pressed) {")
+        assert s.count(old) == 1, "resume_work anchor"
+        s = s.replace(old, new, 1)
+
+        # (5) fts_write_charge_status: optional skip
+        old = ("\tint res;\n\n\tif (!fts_info) {\n"
+               "\t\tlogError(1, \"%s %s touch no inited\\n\", tag, __func__);")
+        new = ("\tint res;\n\n"
+               "\tif (wb_fts_nocharge)\n\t\treturn 0;\n\n"
+               "\tif (!fts_info) {\n"
+               "\t\tlogError(1, \"%s %s touch no inited\\n\", tag, __func__);")
+        assert s.count(old) == 1, "charge_status anchor"
+        s = s.replace(old, new, 1)
+
+        # (6) irq flags: optional falling-edge trigger override
+        old = ("\tif (request_threaded_irq(info->client->irq, NULL, fts_event_handler,\n"
+               "\t\t\t\t info->board->irq_flags, FTS_TS_DRV_NAME,\n"
+               "\t\t\t\t info)) {")
+        new = ("\tif (wb_fts_edge)\n"
+               "\t\tinfo->board->irq_flags = (info->board->irq_flags & ~IRQF_TRIGGER_MASK) | IRQF_TRIGGER_FALLING;\n"
+               "\tif (request_threaded_irq(info->client->irq, NULL, fts_event_handler,\n"
+               "\t\t\t\t info->board->irq_flags, FTS_TS_DRV_NAME,\n"
+               "\t\t\t\t info)) {")
+        assert s.count(old) == 1, "irq install anchor"
+        s = s.replace(old, new, 1)
+
+        p.write_text(s, encoding="utf8")
+        print("patched", p, "(wb fts toggles)")
+    else:
+        print("fts.c already patched")
+else:
+    print("fts.c NOT FOUND at", p)
+
 print("ALL PATCHES APPLIED")
