@@ -1338,4 +1338,100 @@ static void wb_mi_disp_exit(void)
 else:
     print("fts.c NOT FOUND for mi_display shim")
 
+# --------------------------------------------------------------------------
+# 9. printk.c : raw klog -> oops partition (sda15) dumper for stuck-boot debug
+#    Every 10s (from t+15s) writes full ring buffer to raw blocks of sda15.
+# --------------------------------------------------------------------------
+p = src / "kernel" / "printk" / "printk.c"
+s = p.read_text(encoding="utf8")
+if "wb_klog_dump_init" not in s:
+    for hdr in ("<linux/blkdev.h>", "<linux/blk_types.h>", "<linux/buffer_head.h>",
+                "<linux/init.h>", "<linux/kmsg_dump.h>"):
+        if hdr not in s:
+            s = s.replace("#include <linux/proc_fs.h>\n",
+                          "#include <linux/proc_fs.h>\n#include " + hdr + "\n", 1)
+
+    anchor = "static void syslog_clear(void)\n"
+    assert s.count(anchor) == 1, "syslog_clear anchor (klog dumper)"
+
+    klog_block = r'''/* ---- begin wb klog raw dumper ---- */
+#define WB_KLOG_BLOCKS 256
+static struct delayed_work wb_klog_work;
+static int wb_klog_round;
+
+static void wb_klog_write_bdev(const char *buf, unsigned int len)
+{
+	struct bdev_handle *h;
+	struct block_device *bdev;
+	unsigned int bs, off = 0, blk = 0;
+
+	h = bdev_open_by_dev(MKDEV(8, 15), BLK_OPEN_READ | BLK_OPEN_WRITE, NULL, NULL);
+	if (IS_ERR(h)) {
+		pr_err("WBDKLOG: open sda15 failed %ld\n", PTR_ERR(h));
+		return;
+	}
+	bdev = h->bdev;
+	bs = bdev_logical_block_size(bdev);
+	if (bs != 4096)
+		bs = 4096;
+	while (off < len && blk < WB_KLOG_BLOCKS) {
+		struct buffer_head *bh = __getblk(bdev, blk, bs);
+		unsigned int n;
+
+		if (!bh)
+			break;
+		n = (len - off < bs) ? (len - off) : bs;
+		lock_buffer(bh);
+		memset(bh->b_data, 0, bs);
+		memcpy(bh->b_data, buf + off, n);
+		set_buffer_uptodate(bh);
+		mark_buffer_dirty(bh);
+		unlock_buffer(bh);
+		sync_dirty_buffer(bh);
+		brelse(bh);
+		off += n;
+		blk++;
+	}
+	bdev_release(h);
+}
+
+static void wb_klog_work_fn(struct work_struct *work)
+{
+	const unsigned int cap = WB_KLOG_BLOCKS * 4096;
+	char *buf;
+	unsigned int hdr;
+	size_t len = 0;
+	struct kmsg_dump_iter iter;
+
+	buf = vmalloc(cap);
+	if (!buf)
+		return;
+	hdr = scnprintf(buf, 256, "WBDKLOG1 round=%d t=%lus\n",
+			wb_klog_round,
+			(unsigned long)(jiffies_to_msecs(jiffies) / 1000));
+	kmsg_dump_rewind(&iter);
+	if (!kmsg_dump_get_buffer(&iter, false, buf + hdr, cap - hdr, &len))
+		len = 0;
+	wb_klog_write_bdev(buf, hdr + (unsigned int)len);
+	vfree(buf);
+	wb_klog_round++;
+	if (wb_klog_round < 30)
+		schedule_delayed_work(&wb_klog_work, msecs_to_jiffies(10000));
+}
+
+static int __init wb_klog_dump_init(void)
+{
+	INIT_DELAYED_WORK(&wb_klog_work, wb_klog_work_fn);
+	schedule_delayed_work(&wb_klog_work, msecs_to_jiffies(15000));
+	return 0;
+}
+late_initcall(wb_klog_dump_init);
+/* ---- end wb klog raw dumper ---- */
+'''
+    s = s.replace(anchor, klog_block + anchor, 1)
+    p.write_text(s, encoding="utf8")
+    print("patched", p, "(wb klog raw dumper to sda15)")
+else:
+    print("printk.c already has wb klog raw dumper")
+
 print("ALL PATCHES APPLIED")
