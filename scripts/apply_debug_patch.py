@@ -698,6 +698,9 @@ if "wb_pmsg_dump_init" not in s:
 #define WB_SLOT_COUNT  4
 #define WB_DATA_OFF    0x1000UL
 #define WB_META_OFF    0x140000UL
+#define WB_MIRROR_OFF  0x1c0000UL
+#define WB_MIRROR_SIZE 0x20000UL
+#define WB_MARK_OFF    0x1e0000UL
 #define WB_META_MAGIC  0x314d4257U
 
 static char *wb_pmsg;
@@ -746,7 +749,62 @@ static void wb_pmsg_store(unsigned int round, int reason)
 		memcpy(dst + hlen, wb_pmsg_buf, len);
 	memcpy(dst + hlen + len, tail, sizeof(tail));
 	dcache_clean_poc((unsigned long)dst, (unsigned long)dst + WB_SLOT_SIZE);
+	{
+		char *md = wb_pmsg + WB_MIRROR_OFF;
+		size_t mlen = len;
+
+		if (mlen > WB_MIRROR_SIZE - 512)
+			mlen = WB_MIRROR_SIZE - 512;
+		memset(md, 0, WB_MIRROR_SIZE);
+		memcpy(md, hdr, hlen);
+		if (mlen)
+			memcpy(md + hlen, wb_pmsg_buf, mlen);
+		memcpy(md + hlen + mlen, tail, sizeof(tail));
+		dcache_clean_poc((unsigned long)md, (unsigned long)md + WB_MIRROR_SIZE);
+	}
+	{
+		u32 *mk = (u32 *)(wb_pmsg + WB_MARK_OFF);
+
+		mk[0] = 0x4b4d0000U | (round & 0xffffU);
+		mk[1] = wb_pmsg_boot;
+		dcache_clean_poc((unsigned long)mk, (unsigned long)mk + 64);
+	}
 	mutex_unlock(&wb_pmsg_lock);
+}
+
+static void wb_pmsg_scan(const char *tag)
+{
+	int i;
+	u32 *h = (u32 *)wb_pmsg;
+	u8 *m = (u8 *)(wb_pmsg + WB_MIRROR_OFF);
+	u32 *mk = (u32 *)(wb_pmsg + WB_MARK_OFF);
+	size_t j, mnz = 0, mfirst = 0;
+
+	for (j = 0; j < WB_MIRROR_SIZE; j++) {
+		if (m[j]) {
+			mnz++;
+			if (!mfirst)
+				mfirst = j + 1;
+		}
+	}
+	pr_info("wb_scan[%s]: hdr sig=%08x start=%u size=%u | mirror nz=%zu first=%zd w0=%08x | mark %08x %08x\n",
+		tag, h[0], h[1], h[2], mnz, mfirst ? mfirst - 1 : 0,
+		((u32 *)m)[0], mk[0], mk[1]);
+	for (i = 0; i < WB_SLOT_COUNT; i++) {
+		u8 *s = (u8 *)(wb_pmsg + WB_DATA_OFF + (size_t)i * WB_SLOT_SIZE);
+		size_t first = 0, nz = 0;
+
+		for (j = 0; j < WB_SLOT_SIZE; j++) {
+			if (s[j]) {
+				nz++;
+				if (!first)
+					first = j + 1;
+			}
+		}
+		pr_info("wb_scan[%s]: slot%d nz=%zu first=%zd w0=%08x w1=%08x\n",
+			tag, i, nz, first ? first - 1 : 0,
+			((u32 *)s)[0], ((u32 *)s)[1]);
+	}
 }
 
 static void wb_pmsg_work_fn(struct work_struct *work)
@@ -754,6 +812,8 @@ static void wb_pmsg_work_fn(struct work_struct *work)
 	int round = wb_pmsg_round;
 
 	wb_pmsg_store((unsigned int)round, -1);
+	if (round == 3 || round == 43)
+		wb_pmsg_scan(round == 3 ? "r3" : "r43");
 	wb_pmsg_round = (unsigned int)(round + 1);
 	if (wb_pmsg_round < 45)
 		schedule_delayed_work(&wb_pmsg_work, msecs_to_jiffies(1000));
@@ -800,6 +860,18 @@ static const struct proc_ops wb_pmsg_proc_ops = {
 	.proc_lseek = default_llseek,
 };
 
+static ssize_t wb_scan_proc_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	if (wb_pmsg)
+		wb_pmsg_scan("man");
+	return count;
+}
+
+static const struct proc_ops wb_scan_proc_ops = {
+	.proc_write = wb_scan_proc_write,
+};
+
 static unsigned int wb_pmsg_meta_boot(void)
 {
 	u32 *meta = (u32 *)(wb_pmsg + WB_META_OFF);
@@ -823,6 +895,7 @@ static int __init wb_pmsg_dump_init(void)
 	wb_pmsg_buf = vmalloc(WB_SLOT_SIZE);
 	if (!wb_pmsg_buf)
 		return 0;
+	wb_pmsg_scan("init");
 	wb_pmsg_boot = wb_pmsg_meta_boot();
 	for (i = 0; i < WB_SLOT_COUNT; i++) {
 		char name[16];
@@ -831,6 +904,7 @@ static int __init wb_pmsg_dump_init(void)
 		proc_create_data(name, 0444, NULL, &wb_pmsg_proc_ops,
 				 (void *)(unsigned long)i);
 	}
+	proc_create("wbscan", 0222, NULL, &wb_scan_proc_ops);
 	wb_pmsg_dumper.dump = wb_pmsg_dump_cb;
 	wb_pmsg_dumper.max_reason = KMSG_DUMP_MAX;
 	kmsg_dump_register(&wb_pmsg_dumper);
