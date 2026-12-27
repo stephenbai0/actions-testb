@@ -674,13 +674,15 @@ print("ALL PATCHES APPLIED")
 
 # --------------------------------------------------------------------------
 # 8. printk.c : RAM-backed klog dumper into ramoops pmsg zone (0xa7200000)
+#    Uses the linear map (reserved mem is still mapped) + dcache clean.
 #    Slots survive warm reset and are readable via /proc/wbklog0..3.
 # --------------------------------------------------------------------------
 p = src / "kernel" / "printk" / "printk.c"
 s = p.read_text(encoding="utf8")
 if "wb_pmsg_dump_init" not in s:
-    for hdr in ("<linux/io.h>", "<linux/kmsg_dump.h>", "<linux/uaccess.h>",
-                "<linux/mutex.h>", "<linux/string.h>", "<linux/proc_fs.h>"):
+    for hdr in ("<linux/io.h>", "<asm/cacheflush.h>", "<linux/kmsg_dump.h>",
+                "<linux/uaccess.h>", "<linux/mutex.h>", "<linux/string.h>",
+                "<linux/proc_fs.h>"):
         inc = "#include " + hdr + "\n"
         if inc not in s:
             anchor_inc = "#include <linux/proc_fs.h>\n"
@@ -692,27 +694,18 @@ if "wb_pmsg_dump_init" not in s:
 
     block = r'''/* ---- begin wb pmsg-ram klog dumper ---- */
 #define WB_PMSG_PHYS   0xa7200000UL
-#define WB_PMSG_SIZE   0x200000UL
 #define WB_SLOT_SIZE   0x40000UL
 #define WB_SLOT_COUNT  4
 #define WB_META_OFF    0x100000UL
 #define WB_META_MAGIC  0x314d4257U
 
-static void __iomem *wb_pmsg;
+static char *wb_pmsg;
 static DEFINE_MUTEX(wb_pmsg_lock);
 static char *wb_pmsg_buf;
 static unsigned int wb_pmsg_boot;
 static unsigned int wb_pmsg_round;
 static struct delayed_work wb_pmsg_work;
 static struct kmsg_dumper wb_pmsg_dumper;
-
-static int wb_pmsg_map(void)
-{
-	if (wb_pmsg)
-		return 0;
-	wb_pmsg = ioremap(WB_PMSG_PHYS, WB_PMSG_SIZE);
-	return wb_pmsg ? 0 : -ENOMEM;
-}
 
 static size_t wb_pmsg_capture(char *buf, size_t cap)
 {
@@ -730,17 +723,13 @@ static void wb_pmsg_store(unsigned int round, int reason)
 	unsigned int slot, maxbody;
 	char hdr[128];
 	size_t hlen, len;
-	void __iomem *dst;
+	char *dst;
 	static const char tail[] = "\nWBPMSG1-END\n";
 
-	if (!wb_pmsg_buf)
+	if (!wb_pmsg || !wb_pmsg_buf)
 		return;
 	if (!mutex_trylock(&wb_pmsg_lock))
 		return;
-	if (!wb_pmsg && wb_pmsg_map()) {
-		mutex_unlock(&wb_pmsg_lock);
-		return;
-	}
 	maxbody = WB_SLOT_SIZE - 512;
 	len = wb_pmsg_capture(wb_pmsg_buf, maxbody);
 	slot = wb_pmsg_boot & (WB_SLOT_COUNT - 1);
@@ -750,12 +739,12 @@ static void wb_pmsg_store(unsigned int round, int reason)
 			 (unsigned long)(jiffies_to_msecs(jiffies) / 1000),
 			 reason);
 	dst = wb_pmsg + (size_t)slot * WB_SLOT_SIZE;
-	memset_io(dst, 0, WB_SLOT_SIZE);
-	memcpy_toio(dst, hdr, hlen);
+	memset(dst, 0, WB_SLOT_SIZE);
+	memcpy(dst, hdr, hlen);
 	if (len)
-		memcpy_toio(dst + hlen, wb_pmsg_buf, len);
-	memcpy_toio(dst + hlen + len, tail, sizeof(tail));
-	wmb();
+		memcpy(dst + hlen, wb_pmsg_buf, len);
+	memcpy(dst + hlen + len, tail, sizeof(tail));
+	dcache_clean_poc((unsigned long)dst, (unsigned long)dst + WB_SLOT_SIZE);
 	mutex_unlock(&wb_pmsg_lock);
 }
 
@@ -783,13 +772,13 @@ static ssize_t wb_pmsg_proc_read(struct file *file, char __user *ubuf,
 	size_t done = 0;
 	loff_t pos = *ppos;
 
-	if (!wb_pmsg && wb_pmsg_map())
+	if (!wb_pmsg)
 		return -ENODEV;
 	while (done < count && pos < (loff_t)WB_SLOT_SIZE) {
 		size_t n = 0;
 
 		while (n < sizeof(kbuf) && pos < (loff_t)WB_SLOT_SIZE) {
-			unsigned char c = readb(wb_pmsg + (size_t)slot * WB_SLOT_SIZE + pos);
+			unsigned char c = (unsigned char)wb_pmsg[(size_t)slot * WB_SLOT_SIZE + pos];
 
 			if (c == 0)
 				goto out;
@@ -812,16 +801,16 @@ static const struct proc_ops wb_pmsg_proc_ops = {
 
 static unsigned int wb_pmsg_meta_boot(void)
 {
-	u32 magic, boot;
+	u32 *meta = (u32 *)(wb_pmsg + WB_META_OFF);
+	u32 magic = meta[0];
+	u32 boot = meta[1];
 
-	magic = readl(wb_pmsg + WB_META_OFF);
-	boot = readl(wb_pmsg + WB_META_OFF + 4);
 	if (magic != WB_META_MAGIC || boot == 0 || boot > 0x7fffffffU)
 		boot = 0;
 	boot++;
-	writel(WB_META_MAGIC, wb_pmsg + WB_META_OFF);
-	writel(boot, wb_pmsg + WB_META_OFF + 4);
-	wmb();
+	meta[0] = WB_META_MAGIC;
+	meta[1] = boot;
+	dcache_clean_poc((unsigned long)meta, (unsigned long)meta + 64);
 	return boot;
 }
 
@@ -829,8 +818,7 @@ static int __init wb_pmsg_dump_init(void)
 {
 	int i;
 
-	if (wb_pmsg_map())
-		return 0;
+	wb_pmsg = (char *)phys_to_virt(WB_PMSG_PHYS);
 	wb_pmsg_buf = vmalloc(WB_SLOT_SIZE);
 	if (!wb_pmsg_buf)
 		return 0;
