@@ -945,7 +945,7 @@ if "WB_RAMC_NOZAP" not in s:
     s = s.replace(old, new, 1)
 
     old = '\terr = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0);\n'
-    new = '\terr = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0, PRZ_FLAG_ZAP_OLD);\n'
+    new = '\terr = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0, 0); /* WB_RAMC_CONSOLEKEEP */\n'
     assert s.count(old) == 1, "console call anchor"
     s = s.replace(old, new, 1)
 
@@ -960,3 +960,56 @@ else:
     print("ram.c already patched (WB_RAMC_NOZAP)")
 
 print("ALL PATCHES APPLIED")
+
+
+# --------------------------------------------------------------------------
+# 10. printk.c : /proc/wbconsole -> raw dump of ramoops console zone
+#     (0xa7000000, 2 MiB) so the log of a crashed recovery boot can be read
+#     from the next boot even without pstore.
+# --------------------------------------------------------------------------
+p = src / "kernel" / "printk" / "printk.c"
+s = p.read_text(encoding="utf8")
+if "wb_console_proc_read" not in s:
+    fn = r"""#define WB_CONSOLE_PHYS 0xa7000000UL
+#define WB_CONSOLE_SIZE 0x200000UL
+
+static ssize_t wb_console_proc_read(struct file *file, char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	char *base = (char *)phys_to_virt(WB_CONSOLE_PHYS);
+	loff_t pos = *ppos;
+	size_t done = 0;
+
+	if (pos >= (loff_t)WB_CONSOLE_SIZE)
+		return 0;
+	if (count > (size_t)WB_CONSOLE_SIZE - (size_t)pos)
+		count = (size_t)WB_CONSOLE_SIZE - (size_t)pos;
+	while (done < count) {
+		size_t chunk = min_t(size_t, count - done, 4096);
+
+		if (copy_to_user(ubuf + done, base + pos + done, chunk))
+			return done ? (ssize_t)done : -EFAULT;
+		done += chunk;
+	}
+	*ppos = pos + done;
+	return (ssize_t)done;
+}
+
+static const struct proc_ops wb_console_proc_ops = {
+	.proc_read = wb_console_proc_read,
+	.proc_lseek = default_llseek,
+};
+
+"""
+    anc = "static int __init wb_pmsg_dump_init(void)\n"
+    assert s.count(anc) == 1, "wb_pmsg_dump_init anchor"
+    s = s.replace(anc, fn + anc, 1)
+    anc2 = '\tproc_create("wbscan", 0222, NULL, &wb_scan_proc_ops);\n'
+    assert s.count(anc2) == 1, "wbscan proc_create anchor"
+    s = s.replace(anc2, anc2 + '\tproc_create("wbconsole", 0444, NULL, &wb_console_proc_ops);\n', 1)
+    p.write_text(s, encoding="utf8")
+    print("patched", p, "(wbconsole raw console dump)")
+else:
+    print("printk.c already has wbconsole")
+
+print("ALL PATCHES APPLIED (v6)")
