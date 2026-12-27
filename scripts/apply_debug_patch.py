@@ -696,7 +696,8 @@ if "wb_pmsg_dump_init" not in s:
 #define WB_PMSG_PHYS   0xa7200000UL
 #define WB_SLOT_SIZE   0x40000UL
 #define WB_SLOT_COUNT  4
-#define WB_META_OFF    0x100000UL
+#define WB_DATA_OFF    0x1000UL
+#define WB_META_OFF    0x140000UL
 #define WB_META_MAGIC  0x314d4257U
 
 static char *wb_pmsg;
@@ -738,7 +739,7 @@ static void wb_pmsg_store(unsigned int round, int reason)
 			 wb_pmsg_boot, round,
 			 (unsigned long)(jiffies_to_msecs(jiffies) / 1000),
 			 reason);
-	dst = wb_pmsg + (size_t)slot * WB_SLOT_SIZE;
+	dst = wb_pmsg + WB_DATA_OFF + (size_t)slot * WB_SLOT_SIZE;
 	memset(dst, 0, WB_SLOT_SIZE);
 	memcpy(dst, hdr, hlen);
 	if (len)
@@ -778,7 +779,7 @@ static ssize_t wb_pmsg_proc_read(struct file *file, char __user *ubuf,
 		size_t n = 0;
 
 		while (n < sizeof(kbuf) && pos < (loff_t)WB_SLOT_SIZE) {
-			unsigned char c = (unsigned char)wb_pmsg[(size_t)slot * WB_SLOT_SIZE + pos];
+			unsigned char c = (unsigned char)wb_pmsg[WB_DATA_OFF + (size_t)slot * WB_SLOT_SIZE + pos];
 
 			if (c == 0)
 				goto out;
@@ -835,8 +836,8 @@ static int __init wb_pmsg_dump_init(void)
 	kmsg_dump_register(&wb_pmsg_dumper);
 	INIT_DELAYED_WORK(&wb_pmsg_work, wb_pmsg_work_fn);
 	schedule_delayed_work(&wb_pmsg_work, msecs_to_jiffies(1000));
-	pr_info("wb_pmsg_dump: ready boot=%u phys=%lx\n",
-		wb_pmsg_boot, (unsigned long)WB_PMSG_PHYS);
+	pr_info("wb_pmsg_dump: ready boot=%u phys=%lx+%x\n",
+		wb_pmsg_boot, (unsigned long)WB_PMSG_PHYS, (unsigned int)WB_DATA_OFF);
 	return 0;
 }
 late_initcall(wb_pmsg_dump_init);
@@ -847,5 +848,41 @@ late_initcall(wb_pmsg_dump_init);
     print("patched", p, "(wb pmsg ram klog dumper)")
 else:
     print("printk.c already has wb pmsg ram klog dumper")
+
+print("ALL PATCHES APPLIED")
+
+
+# --------------------------------------------------------------------------
+# 9. fs/pstore/ram.c : keep the ramoops pmsg persistent_ram zone across boots
+#    (WB_RAMC_NOZAP). The pmsg zone backs the wb_pmsg_dump klog snapshots, so
+#    it must not be wiped by PRZ_FLAG_ZAP_OLD on every boot.
+# --------------------------------------------------------------------------
+p = src / "fs" / "pstore" / "ram.c"
+s = p.read_text(encoding="utf8")
+if "WB_RAMC_NOZAP" not in s:
+    old = "\t\t\t    phys_addr_t *paddr, size_t sz, u32 sig)\n"
+    new = "\t\t\t    phys_addr_t *paddr, size_t sz, u32 sig,\n\t\t\t    unsigned int flags) /* WB_RAMC_NOZAP */\n"
+    assert s.count(old) == 1, "ramoops_init_prz signature anchor"
+    s = s.replace(old, new, 1)
+
+    old = "\t\t\t\t  cxt->memtype, PRZ_FLAG_ZAP_OLD, label);\n"
+    new = "\t\t\t\t  cxt->memtype, flags, label);\n"
+    assert s.count(old) == 1, "persistent_ram_new flags anchor"
+    s = s.replace(old, new, 1)
+
+    old = '\terr = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0);\n'
+    new = '\terr = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,\n\t\t\t       cxt->console_size, 0, PRZ_FLAG_ZAP_OLD);\n'
+    assert s.count(old) == 1, "console call anchor"
+    s = s.replace(old, new, 1)
+
+    old = '\terr = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,\n\t\t\t\tcxt->pmsg_size, 0);\n'
+    new = '\terr = ramoops_init_prz("pmsg", dev, cxt, &cxt->mprz, &paddr,\n\t\t\t\tcxt->pmsg_size, 0, 0);\n'
+    assert s.count(old) == 1, "pmsg call anchor"
+    s = s.replace(old, new, 1)
+
+    p.write_text(s, encoding="utf8")
+    print("patched", p, "(pmsg zone kept across boots)")
+else:
+    print("ram.c already patched (WB_RAMC_NOZAP)")
 
 print("ALL PATCHES APPLIED")
