@@ -1062,14 +1062,14 @@ static void wb_oops_dump(unsigned int round, int reason)
 		return;
 	sec = WB_OOPS_SEC_BASE +
 		(sector_t)(seq % WB_OOPS_SLOTS) * (WB_OOPS_CHUNK / 512);
-	bio = bio_alloc(GFP_NOIO, 1);
+	bio = bio_alloc(bdev, 1, REQ_OP_WRITE | REQ_SYNC, GFP_NOIO);
 	if (!bio) {
 		blkdev_put(bdev, NULL);
 		return;
 	}
 	bio_set_dev(bio, bdev);
-	bio.bi_iter.bi_sector = sec;
-	bio.bi_opf = REQ_OP_WRITE | REQ_SYNC;
+	bio->bi_iter.bi_sector = sec;
+	bio->bi_opf = REQ_OP_WRITE | REQ_SYNC;
 	if (bio_add_page(bio, wb_oops_page, WB_OOPS_CHUNK, 0) != WB_OOPS_CHUNK) {
 		bio_put(bio);
 		blkdev_put(bdev, NULL);
@@ -1095,6 +1095,9 @@ static const struct proc_ops wb_oops_proc_ops = {
     anc2 = "static int __init wb_pmsg_dump_init(void)\n"
     assert s.count(anc2) == 1, "init anchor"
     s = s.replace(anc2, fn + anc2, 1)
+    anc_w = "static void wb_pmsg_work_fn(struct work_struct *work)\n"
+    assert s.count(anc_w) == 1, "work_fn decl anchor"
+    s = s.replace(anc_w, "static void wb_oops_dump(unsigned int round, int reason);\n\n" + anc_w, 1)
     old = "\twb_pmsg_store((unsigned int)round, -1);\n"
     new = ("\twb_pmsg_store((unsigned int)round, -1);\n"
            "\tif (round == 1 || round == 2 || round == 3 || round == 5 ||\n"
