@@ -1012,4 +1012,104 @@ static const struct proc_ops wb_console_proc_ops = {
 else:
     print("printk.c already has wbconsole")
 
-print("ALL PATCHES APPLIED (v6)")
+
+
+
+# --------------------------------------------------------------------------
+# 11. printk.c : dump kmsg snapshots to the oops partition (/dev/block/sda15)
+#     so a hanging recovery boot leaves its kernel log in flash (RAM ramoops
+#     is wiped by the bootloader on warm reboot on this device).
+# --------------------------------------------------------------------------
+p = src / "kernel" / "printk" / "printk.c"
+s = p.read_text(encoding="utf8")
+if "wb_oops_dump" not in s:
+    inc = '#include <linux/blkdev.h>\n#include <linux/bio.h>\n'
+    anc = '#include <linux/uaccess.h>\n'
+    assert s.count(anc) == 1, "uaccess include anchor"
+    s = s.replace(anc, anc + inc, 1)
+
+    fn = r"""#define WB_OOPS_DEV          "/dev/block/sda15"
+#define WB_OOPS_CHUNK        0x10000UL   /* 64 KiB per snapshot */
+#define WB_OOPS_SEC_BASE     8192ULL     /* 4 MiB into sda15 */
+#define WB_OOPS_SLOTS        48
+static struct page *wb_oops_page;
+static unsigned int wb_oops_seq;
+
+static void wb_oops_dump(unsigned int round, int reason)
+{
+	struct block_device *bdev;
+	struct bio *bio;
+	char *p;
+	size_t len, hlen;
+	sector_t sec;
+	unsigned int seq;
+
+	if (!wb_oops_page || !wb_pmsg_buf || oops_in_progress)
+		return;
+	len = wb_pmsg_capture(wb_pmsg_buf, WB_OOPS_CHUNK - 256);
+	p = page_address(wb_oops_page);
+	memset(p, 0, WB_OOPS_CHUNK);
+	seq = wb_oops_seq++;
+	hlen = scnprintf(p, 256,
+		"WBOOPS1 seq=%u round=%u t=%lus reason=%d len=%zu\n",
+		seq, round, (unsigned long)(jiffies_to_msecs(jiffies) / 1000),
+		reason, len);
+	if (len)
+		memcpy(p + hlen, wb_pmsg_buf, len);
+	bdev = blkdev_get_by_path(WB_OOPS_DEV,
+		BLK_OPEN_WRITE | BLK_OPEN_NDELAY, NULL, NULL);
+	if (IS_ERR(bdev))
+		return;
+	sec = WB_OOPS_SEC_BASE +
+		(sector_t)(seq % WB_OOPS_SLOTS) * (WB_OOPS_CHUNK / 512);
+	bio = bio_alloc(GFP_NOIO, 1);
+	if (!bio) {
+		blkdev_put(bdev, NULL);
+		return;
+	}
+	bio_set_dev(bio, bdev);
+	bio.bi_iter.bi_sector = sec;
+	bio.bi_opf = REQ_OP_WRITE | REQ_SYNC;
+	if (bio_add_page(bio, wb_oops_page, WB_OOPS_CHUNK, 0) != WB_OOPS_CHUNK) {
+		bio_put(bio);
+		blkdev_put(bdev, NULL);
+		return;
+	}
+	submit_bio_wait(bio);
+	bio_put(bio);
+	blkdev_put(bdev, NULL);
+}
+
+static ssize_t wb_oops_proc_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	wb_oops_dump(0xfffffff0U, -2);
+	return count;
+}
+
+static const struct proc_ops wb_oops_proc_ops = {
+	.proc_write = wb_oops_proc_write,
+};
+
+"""
+    anc2 = "static int __init wb_pmsg_dump_init(void)\n"
+    assert s.count(anc2) == 1, "init anchor"
+    s = s.replace(anc2, fn + anc2, 1)
+    old = "\twb_pmsg_store((unsigned int)round, -1);\n"
+    new = ("\twb_pmsg_store((unsigned int)round, -1);\n"
+           "\tif (round == 1 || round == 2 || round == 3 || round == 5 ||\n"
+           "\t    round == 8 || round == 12 || round == 18 || round == 25 ||\n"
+           "\t    round == 35 || round == 44)\n"
+           "\t\twb_oops_dump((unsigned int)round, -1);\n")
+    assert s.count(old) == 1, "work_fn anchor"
+    s = s.replace(old, new, 1)
+    anc3 = '\tproc_create("wbconsole", 0444, NULL, &wb_console_proc_ops);\n'
+    assert s.count(anc3) == 1, "wbconsole anchor"
+    s = s.replace(anc3, anc3 + '\twb_oops_page = alloc_pages(GFP_KERNEL, 4);\n'
+                  '\tproc_create("wboops", 0222, NULL, &wb_oops_proc_ops);\n', 1)
+    p.write_text(s, encoding="utf8")
+    print("patched", p, "(wb_oops_dump -> sda15)")
+else:
+    print("printk.c already has wb_oops_dump")
+
+print("ALL PATCHES APPLIED (v7)")
