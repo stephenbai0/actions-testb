@@ -291,7 +291,7 @@ err_invoke:
 """
     s = once(s, FOPS + "\n", "", "remove original fops")
 
-    LEGACY = FOPS + r'''/* ===== 5.10 legacy fastrpc ABI compat (begin) ===== */
+    LEGACY = "static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,\n\t\t\t\t unsigned long arg);\n\n" + FOPS + r'''/* ===== 5.10 legacy fastrpc ABI compat (begin) ===== */
 /*
  * 5.10 legacy fastrpc ABI compatibility layer.
  * The stock 5.10 vendor user space (libcdsprpc / libadsprpc, adsrpcd,
@@ -430,9 +430,6 @@ static const struct legacy_node_def legacy_node_defs[LEGACY_NODE_COUNT] = {
 static struct fastrpc_device_node legacy_nodes[LEGACY_NODE_COUNT];
 static DEFINE_MUTEX(legacy_nodes_lock);
 static bool legacy_nodes_registered;
-
-static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
-				 unsigned long arg);
 
 static u32 legacy_attr_to_66(u32 attr)
 {
