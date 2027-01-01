@@ -1,0 +1,122 @@
+name: Build frpc-adsprpc 6.6 with 5.10 ABI compat
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CLANG_DIR: ${{ github.workspace }}/clang
+      KERNEL_SRC: ${{ github.workspace }}/kernel
+      OUT_DIR: ${{ github.workspace }}/out
+      CLANG_VERSION: r510928
+      DSP_DIR: vendor/xiaomi/sm8450-modules/qcom/opensource/dsp-kernel
+
+    steps:
+      - name: Checkout build configs
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            build-essential bc bison flex libssl-dev libncurses-dev \
+            libelf-dev dwarves xz-utils curl ca-certificates zip unzip \
+            python3 rsync ccache file binutils-aarch64-linux-gnu
+          df -h
+
+      - name: Download Android clang 18.0.0 (r510928)
+        run: |
+          mkdir -p "$CLANG_DIR"
+          curl -fL --retry 4 --retry-delay 5 -o /tmp/clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android15-release/clang-${CLANG_VERSION}.tar.gz"
+          tar -xf /tmp/clang.tar.gz -C "$CLANG_DIR"
+          "$CLANG_DIR/bin/clang" --version
+
+      - name: Clone DoraCore Rebase-6.6 kernel source
+        run: |
+          git clone --depth 1 --branch Rebase-6.6 \
+            https://github.com/dopaemon/android_kernel_xiaomi_common.git "$KERNEL_SRC"
+          cd "$KERNEL_SRC"
+          git log -1 --oneline
+          touch "$KERNEL_SRC/.scmversion"
+
+      - name: Apply 5.10 fastrpc ABI compat patch
+        run: |
+          python3 "${{ github.workspace }}/scripts/apply_fastrpc_compat.py"
+          echo "legacy refs in fastrpc.c: $(grep -c fastrpc_legacy "$KERNEL_SRC/$DSP_DIR/dsp/fastrpc.c")"
+          echo "legacy fields in fastrpc_shared.h: $(grep -c legacy_abi "$KERNEL_SRC/$DSP_DIR/dsp/fastrpc_shared.h")"
+          echo "legacy hooks in fastrpc_rpmsg.c: $(grep -c fastrpc_legacy "$KERNEL_SRC/$DSP_DIR/dsp/fastrpc_rpmsg.c")"
+
+      - name: Prepare kernel build tree (olddefconfig + modules_prepare)
+        run: |
+          mkdir -p "$OUT_DIR"
+          cp "${{ github.workspace }}/configs/unicorn-6.6.config" "$OUT_DIR/.config"
+          export PATH="$CLANG_DIR/bin:$PATH"
+          export LD_LIBRARY_PATH="$CLANG_DIR/lib:$CLANG_DIR/lib64:${LD_LIBRARY_PATH:-}"
+          cd "$KERNEL_SRC"
+          MAKE_ARGS=(
+            O="$OUT_DIR"
+            LOCALVERSION=
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            HOSTCC=clang
+            HOSTCXX=clang++
+            HOSTAR=llvm-ar
+            HOSTLD=ld.lld
+          )
+          make "${MAKE_ARGS[@]}" olddefconfig
+          make -j2 "${MAKE_ARGS[@]}" modules_prepare
+          cp "${{ github.workspace }}/symvers/Module.symvers" "$OUT_DIR/Module.symvers"
+          ls -l "$OUT_DIR/Module.symvers" "$OUT_DIR/include/generated/autoconf.h"
+
+      - name: Build frpc-adsprpc.ko only (incremental external module build)
+        run: |
+          export PATH="$CLANG_DIR/bin:$PATH"
+          export LD_LIBRARY_PATH="$CLANG_DIR/lib:$CLANG_DIR/lib64:${LD_LIBRARY_PATH:-}"
+          cd "$KERNEL_SRC"
+          make O="$OUT_DIR" LOCALVERSION= ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            HOSTCC=clang HOSTCXX=clang++ HOSTAR=llvm-ar HOSTLD=ld.lld \
+            M="$DSP_DIR" \
+            DSP_ROOT="$KERNEL_SRC/$DSP_DIR" \
+            KBUILD_EXTRA_SYMBOLS="$OUT_DIR/Module.symvers" \
+            -j2 modules
+          ls -lh "$KERNEL_SRC/$DSP_DIR/frpc-adsprpc.ko"
+
+      - name: Package artifact
+        run: |
+          mkdir -p "${{ github.workspace }}/artifacts"
+          KO=$(find "$KERNEL_SRC" "$OUT_DIR" -name frpc-adsprpc.ko | head -n1)
+          test -n "$KO"
+          cp "$KO" "${{ github.workspace }}/artifacts/frpc-adsprpc.ko"
+          cp "$OUT_DIR/.config" "${{ github.workspace }}/artifacts/.config"
+          (cd "${{ github.workspace }}/artifacts" && zip -r -q "${{ github.workspace }}/frpc-compat-build.zip" .)
+          ls -lh "${{ github.workspace }}/frpc-compat-build.zip"
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: frpc-compat-build
+          path: frpc-compat-build.zip
+          retention-days: 14
+          if-no-files-found: error
