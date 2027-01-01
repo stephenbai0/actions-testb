@@ -380,16 +380,35 @@ struct legacy_munmap_fd {
 	s64 len;
 };
 
+/*
+ * 5.10 struct fastrpc_ioctl_mem_map:
+ *   int version; union { struct fastrpc_mem_map m; int reserved[14]; };
+ * The union is 8-byte aligned, so m starts at offset 8 (4 bytes padding
+ * after version), and struct fastrpc_mem_map itself is {fd, offset,
+ * flags, attrs, vaddrin, length, vaddrout}.
+ */
 struct legacy_mem_map {
 	s32 version;
+	u32 pad;
 	s32 fd;
 	s32 offset;
 	u32 flags;
 	s32 attrs;
-	u32 pad;
 	u64 vaddrin;
 	u64 length;
 	u64 vaddrout;
+	u32 reserved[4];
+};
+
+/* 5.10 struct fastrpc_ioctl_mem_unmap: version @0, union @8 (8-byte aligned):
+ * struct fastrpc_mem_unmap { int fd; u64 vaddr; size_t length; } */
+struct legacy_mem_unmap {
+	s32 version;
+	u32 pad;
+	s32 fd;
+	u32 pad2;
+	u64 vaddr;
+	u64 length;
 	u32 reserved[4];
 };
 
@@ -803,12 +822,18 @@ static int fastrpc_legacy_mem_map(struct fastrpc_user *fl, unsigned long arg)
 
 static int fastrpc_legacy_mem_unmap(struct fastrpc_user *fl, unsigned long arg)
 {
+	struct legacy_mem_unmap ud;
 	struct fastrpc_mem_unmap req;
 
 	if (atomic_read(&fl->state) != DSP_CREATE_COMPLETE)
 		return -EHOSTDOWN;
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+	if (copy_from_user(&ud, (void __user *)arg, sizeof(ud)))
 		return -EFAULT;
+	memset(&req, 0, sizeof(req));
+	req.vesion = ud.version;
+	req.fd = ud.fd;
+	req.vaddr = ud.vaddr;
+	req.length = ud.length;
 	return fastrpc_req_mem_unmap_impl(fl, &req);
 }
 
