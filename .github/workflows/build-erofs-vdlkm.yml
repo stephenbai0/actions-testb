@@ -23,9 +23,9 @@ jobs:
         run: |
           set -e
           gh release download erofs-inputs -R "${{ github.repository }}" \
-             -p vdlkm_base.img -p frpc-adsprpc.ko -D .
-          ls -lh vdlkm_base.img frpc-adsprpc.ko
-          md5sum vdlkm_base.img frpc-adsprpc.ko
+             -p vdlkm_base.img -p frpc-adsprpc.ko -p fts_touch_spi.ko -D .
+          ls -lh vdlkm_base.img frpc-adsprpc.ko fts_touch_spi.ko
+          md5sum vdlkm_base.img frpc-adsprpc.ko fts_touch_spi.ko
 
       - name: Extract ext4 tree (preserve xattr/symlink/mode)
         run: |
@@ -47,16 +47,19 @@ jobs:
           echo "=== modules.load head ==="
           head -10 /tmp/tree/lib/modules/modules.load || true
 
-      - name: Install patched frpc-adsprpc.ko
+      - name: Install patched modules
         run: |
           set -e
           sudo cp frpc-adsprpc.ko /tmp/tree/lib/modules/frpc-adsprpc.ko
-          sudo chmod 644 /tmp/tree/lib/modules/frpc-adsprpc.ko
-          sudo chown root:root /tmp/tree/lib/modules/frpc-adsprpc.ko
-          echo "=== patched ko ==="
-          ls -l /tmp/tree/lib/modules/frpc-adsprpc.ko
+          sudo cp fts_touch_spi.ko /tmp/tree/lib/modules/fts_touch_spi.ko
+          sudo chmod 644 /tmp/tree/lib/modules/frpc-adsprpc.ko /tmp/tree/lib/modules/fts_touch_spi.ko
+          sudo chown root:root /tmp/tree/lib/modules/frpc-adsprpc.ko /tmp/tree/lib/modules/fts_touch_spi.ko
+          echo "=== patched modules ==="
+          ls -l /tmp/tree/lib/modules/frpc-adsprpc.ko /tmp/tree/lib/modules/fts_touch_spi.ko
           md5sum /tmp/tree/lib/modules/frpc-adsprpc.ko frpc-adsprpc.ko
+          md5sum /tmp/tree/lib/modules/fts_touch_spi.ko fts_touch_spi.ko
           sudo getfattr -d -m security.selinux /tmp/tree/lib/modules/frpc-adsprpc.ko || true
+          sudo getfattr -d -m security.selinux /tmp/tree/lib/modules/fts_touch_spi.ko || true
 
       - name: mkfs.erofs
         run: |
