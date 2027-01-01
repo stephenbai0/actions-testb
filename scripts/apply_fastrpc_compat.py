@@ -327,6 +327,7 @@ err_invoke:
 #define LEGACY_ATTR_KEEP_MAP		0x8
 #define LEGACY_ATTR_NOMAP		16
 #define LEGACY_ASYNC_FASTRPC_CAP	9
+#define LEGACY_MAX_ATTRIBUTES		261
 #define LEGACY_MAX_SCALARS		64
 #define LEGACY_NODE_COUNT		8
 
@@ -534,23 +535,25 @@ static int fastrpc_legacy_invoke(struct fastrpc_user *fl, unsigned long arg,
 	memset(&h, 0, sizeof(h));
 	if (copy_from_user(&h, (void __user *)arg, sz))
 		return -EFAULT;
-	if (!h.pra || !h.sc)
-		return -EINVAL;
 	nscalars = REMOTE_SCALARS_LENGTH(h.sc);
 	nbufs = REMOTE_SCALARS_INBUFS(h.sc) + REMOTE_SCALARS_OUTBUFS(h.sc);
-	if (!nscalars || nscalars > LEGACY_MAX_SCALARS)
+	if (nscalars > LEGACY_MAX_SCALARS)
+		return -EINVAL;
+	if (nscalars && !h.pra)
 		return -EINVAL;
 
-	lpra = kcalloc(nscalars, sizeof(*lpra), GFP_KERNEL);
-	args = kcalloc(nscalars, sizeof(*args), GFP_KERNEL);
-	if (!lpra || !args) {
-		err = -ENOMEM;
-		goto out;
-	}
-	if (copy_from_user(lpra, (void __user *)(uintptr_t)h.pra,
-			   nscalars * sizeof(*lpra))) {
-		err = -EFAULT;
-		goto out;
+	if (nscalars) {
+		lpra = kcalloc(nscalars, sizeof(*lpra), GFP_KERNEL);
+		args = kcalloc(nscalars, sizeof(*args), GFP_KERNEL);
+		if (!lpra || !args) {
+			err = -ENOMEM;
+			goto out;
+		}
+		if (copy_from_user(lpra, (void __user *)(uintptr_t)h.pra,
+				   nscalars * sizeof(*lpra))) {
+			err = -EFAULT;
+			goto out;
+		}
 	}
 	if (h.fds) {
 		fds = kcalloc(nscalars, sizeof(*fds), GFP_KERNEL);
@@ -820,14 +823,27 @@ static int fastrpc_legacy_get_dsp_info(struct fastrpc_user *fl,
 		return -EFAULT;
 	if (lcap.domain >= FASTRPC_DEV_MAX)
 		return -ECHRNG;
-	if (lcap.attribute_id >= FASTRPC_MAX_DSP_ATTRIBUTES)
+	if (lcap.attribute_id >= LEGACY_MAX_ATTRIBUTES)
 		return -EOVERFLOW;
 	if (lcap.domain != (u32)fl->cctx->domain_id)
 		return -ECHRNG;
 	if (!fl->sctx)
 		return -EINVAL;
 	lcap.capability = 0;
-	if (lcap.attribute_id != LEGACY_ASYNC_FASTRPC_CAP) {
+	if (lcap.attribute_id >= FASTRPC_MAX_DSP_ATTRIBUTES) {
+		/* 5.10 kernel-side capabilities: 256..260 */
+		static const u32 legacy_kernel_caps[LEGACY_MAX_ATTRIBUTES -
+						     FASTRPC_MAX_DSP_ATTRIBUTES] = {
+			2, /* PERF_CAPABILITY_SUPPORT (1 << 1) */
+			1, /* KERNEL_ERROR_CODE_V1_SUPPORT */
+			1, /* USERSPACE_ALLOCATION_SUPPORT */
+			0,
+			1, /* NOTIF_V2_SUPPORT */
+		};
+
+		lcap.capability = legacy_kernel_caps[lcap.attribute_id -
+						     FASTRPC_MAX_DSP_ATTRIBUTES];
+	} else if (lcap.attribute_id != LEGACY_ASYNC_FASTRPC_CAP) {
 		memset(&kcap, 0, sizeof(kcap));
 		kcap.domain = lcap.domain;
 		kcap.attribute_id = lcap.attribute_id;
