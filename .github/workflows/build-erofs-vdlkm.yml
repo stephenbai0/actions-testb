@@ -1,0 +1,83 @@
+name: Build erofs vendor_dlkm (patched fastrpc compat)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install erofs / ext4 tools
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq erofs-utils e2fsprogs attr
+          echo "=== versions ==="
+          mkfs.erofs --version 2>&1 | head -3 || true
+          mkfs.erofs --help 2>&1 | head -40 || true
+          debugfs -V 2>&1 | head -3 || true
+
+      - name: Download release inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh release download erofs-inputs -R "${{ github.repository }}" \
+             -p vdlkm_base.img -p frpc-adsprpc.ko -D .
+          ls -lh vdlkm_base.img frpc-adsprpc.ko
+          md5sum vdlkm_base.img frpc-adsprpc.ko
+
+      - name: Extract ext4 tree (preserve xattr/symlink/mode)
+        run: |
+          set -e
+          sudo mkdir -p /mnt/vdlkm /tmp/tree
+          sudo mount -o loop,ro vdlkm_base.img /mnt/vdlkm
+          sudo cp -a /mnt/vdlkm/. /tmp/tree/
+          sudo umount /mnt/vdlkm
+          echo "=== file count / size ==="
+          find /tmp/tree -type f | wc -l
+          find /tmp/tree -type l | wc -l
+          du -sh /tmp/tree
+          echo "=== modules dir ==="
+          ls -l /tmp/tree/lib/modules/frpc-adsprpc.ko
+          sudo getfattr -d -m security.selinux /tmp/tree/lib/modules/frpc-adsprpc.ko || true
+          echo "=== modules.load head ==="
+          head -10 /tmp/tree/lib/modules/modules.load || true
+
+      - name: Install patched frpc-adsprpc.ko
+        run: |
+          set -e
+          sudo cp frpc-adsprpc.ko /tmp/tree/lib/modules/frpc-adsprpc.ko
+          sudo chmod 644 /tmp/tree/lib/modules/frpc-adsprpc.ko
+          sudo chown root:root /tmp/tree/lib/modules/frpc-adsprpc.ko
+          echo "=== patched ko ==="
+          ls -l /tmp/tree/lib/modules/frpc-adsprpc.ko
+          md5sum /tmp/tree/lib/modules/frpc-adsprpc.ko frpc-adsprpc.ko
+          sudo getfattr -d -m security.selinux /tmp/tree/lib/modules/frpc-adsprpc.ko || true
+
+      - name: mkfs.erofs
+        run: |
+          set -e
+          sudo mkfs.erofs -zlz4 -b 4096 vendor_dlkm_erofs.img /tmp/tree 2>&1 | tail -20
+          echo "=== result ==="
+          ls -lh vendor_dlkm_erofs.img
+          md5sum vendor_dlkm_erofs.img
+          python3 - <<'PY'
+          import struct, os
+          f = 'vendor_dlkm_erofs.img'
+          with open(f, 'rb') as fp:
+              fp.seek(0x400)
+              sb = fp.read(64)
+          magic, = struct.unpack_from('<I', sb, 0)
+          blocks, = struct.unpack_from('<I', sb, 0x24)
+          print('magic = 0x%08x (expect 0xe0f5e1e2)' % magic)
+          print('blocks =', blocks, 'size =', os.path.getsize(f), 'blksize =', os.path.getsize(f)//blocks if blocks else 0)
+          assert magic == 0xe0f5e1e2, 'not erofs'
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vdlkm-erofs
+          path: vendor_dlkm_erofs.img
+          if-no-files-found: error
