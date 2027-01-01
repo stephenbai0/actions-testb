@@ -34,6 +34,9 @@ jobs:
           sudo mount -o loop,ro vdlkm_base.img /mnt/vdlkm
           sudo cp -a /mnt/vdlkm/. /tmp/tree/
           sudo umount /mnt/vdlkm
+          sudo rm -rf /tmp/tree/lost+found
+          sudo chown -R runner:runner /tmp/tree
+          sudo chmod -R a+rX /tmp/tree
           echo "=== file count / size ==="
           find /tmp/tree -type f | wc -l
           find /tmp/tree -type l | wc -l
@@ -58,7 +61,8 @@ jobs:
       - name: mkfs.erofs
         run: |
           set -e
-          sudo mkfs.erofs -zlz4 -b 4096 vendor_dlkm_erofs.img /tmp/tree 2>&1 | tail -20
+          sudo mkfs.erofs -zlz4 vendor_dlkm_erofs.img /tmp/tree 2>&1 | tail -20
+          sudo chown runner:runner vendor_dlkm_erofs.img
           echo "=== result ==="
           ls -lh vendor_dlkm_erofs.img
           md5sum vendor_dlkm_erofs.img
@@ -69,9 +73,8 @@ jobs:
               fp.seek(0x400)
               sb = fp.read(64)
           magic, = struct.unpack_from('<I', sb, 0)
-          blocks, = struct.unpack_from('<I', sb, 0x24)
           print('magic = 0x%08x (expect 0xe0f5e1e2)' % magic)
-          print('blocks =', blocks, 'size =', os.path.getsize(f), 'blksize =', os.path.getsize(f)//blocks if blocks else 0)
+          print('size =', os.path.getsize(f), 'u32[0:12] =', [hex(x) for x in struct.unpack_from('<12I', sb, 0)])
           assert magic == 0xe0f5e1e2, 'not erofs'
           PY
 
