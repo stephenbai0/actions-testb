@@ -64,7 +64,7 @@ jobs:
       - name: mkfs.erofs
         run: |
           set -e
-          sudo mkfs.erofs -zlz4 vendor_dlkm_erofs.img /tmp/tree 2>&1 | tail -20
+          sudo mkfs.erofs -zlz4hc,12 -C 65536 vendor_dlkm_erofs.img /tmp/tree 2>&1 | tail -20
           sudo chown runner:runner vendor_dlkm_erofs.img
           echo "=== result ==="
           ls -lh vendor_dlkm_erofs.img
@@ -77,8 +77,10 @@ jobs:
               sb = fp.read(64)
           magic, = struct.unpack_from('<I', sb, 0)
           print('magic = 0x%08x (expect 0xe0f5e1e2)' % magic)
-          print('size =', os.path.getsize(f), 'u32[0:12] =', [hex(x) for x in struct.unpack_from('<12I', sb, 0)])
+          print('size =', os.path.getsize(f), 'partition limit = 40218624',
+                'u32[0:12] =', [hex(x) for x in struct.unpack_from('<12I', sb, 0)])
           assert magic == 0xe0f5e1e2, 'not erofs'
+          assert os.path.getsize(f) <= 40218624, 'image exceeds vendor_dlkm_a partition'
           PY
 
       - name: Upload artifact
