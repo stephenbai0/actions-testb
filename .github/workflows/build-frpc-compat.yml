@@ -99,7 +99,6 @@ jobs:
             HOSTCC=clang HOSTCXX=clang++ HOSTAR=llvm-ar HOSTLD=ld.lld \
             M="$DSP_DIR" \
             DSP_ROOT="$KERNEL_SRC/$DSP_DIR" \
-            KBUILD_EXTRA_SYMBOLS="$OUT_DIR/Module.symvers" \
             -j2 modules
           ls -lh "$KERNEL_SRC/$DSP_DIR/frpc-adsprpc.ko"
 
