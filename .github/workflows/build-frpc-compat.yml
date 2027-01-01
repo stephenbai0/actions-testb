@@ -100,7 +100,7 @@ jobs:
             M="$DSP_DIR" \
             DSP_ROOT="$KERNEL_SRC/$DSP_DIR" \
             -j2 modules
-          ls -lh "$KERNEL_SRC/$DSP_DIR/frpc-adsprpc.ko"
+          find "$OUT_DIR" "$KERNEL_SRC" -name frpc-adsprpc.ko -exec ls -lh {} +
 
       - name: Package artifact
         run: |
